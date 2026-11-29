@@ -54,7 +54,7 @@ jobs:
           [ "$module" = "$version" ] || { echo "::error::$tag's src/odcl/__init__.py says $module."; exit 1; }
           grep -q "^## $version " CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version."; exit 1; }
           { echo "tag=$tag"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: false # a release builds from nothing cached
       - run: uv build
