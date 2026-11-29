@@ -1,7 +1,11 @@
-# Weekly dependency updates. Minor and patch updates arrive as one grouped pull request per ecosystem, and CI merges
-# it once the tests pass (see the dependabot job in workflows/ci.yml). Major updates come one per pull request and wait
-# for a person. A release has to be a week old before it is proposed, so a bad or hijacked one has time to be pulled.
-# The actions' updates also update .github/workflows/actions.lock, which records the commit each version is.
+# Weekly dependency updates, grouped per ecosystem.
+# Patch updates get their own group, so they arrive apart from minor and major ones.
+# .github/workflows/dependabot-merge.yml merges a pull request once its other checks
+# pass if it fixes a security alert or changes only patch versions; minor and major
+# updates wait for a person.
+# A release has to be a week old before it is proposed, so a bad or hijacked one has time
+# to be pulled. The actions' updates also update .github/workflows/actions.lock, which
+# records the commit each version is.
 version: 2
 updates:
   - package-ecosystem: uv
@@ -12,8 +16,11 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      python-patch:
+        patterns: ['*']
+        update-types: [patch]
       python:
-        update-types: [minor, patch]
+        update-types: [minor]
     commit-message:
       prefix: deps
 
@@ -25,8 +32,11 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      actions-patch:
+        patterns: ['*']
+        update-types: [patch]
       actions:
-        update-types: [minor, patch]
+        update-types: [minor]
     commit-message:
       prefix: ci
 
@@ -43,7 +53,11 @@ updates:
       - dependency-name: python
         update-types: ['version-update:semver-major', 'version-update:semver-minor']
     groups:
+      docker-patch:
+        patterns: ['*']
+        update-types: [patch]
       docker:
         patterns: ['*']
+        update-types: [major, minor]
     commit-message:
       prefix: deps
