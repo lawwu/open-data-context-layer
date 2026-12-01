@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: false # nothing cached is carried into what gets published
       - run: uv run --locked --only-group site --python 3.14 python scripts/docs.py build
