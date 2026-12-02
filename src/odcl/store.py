@@ -20,6 +20,8 @@ PostgreSQL database, named by `ODCL_DATABASE_URL`.
 """
 from __future__ import annotations
 
+from typing import LiteralString, cast
+
 import getpass
 import hashlib
 import json
@@ -32,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from importlib import resources
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 
 from . import runs
@@ -59,21 +61,23 @@ ENTRY_LOCKS = 512  # entries are locked by stripe, so an import of any size hold
 TOKEN = re.compile(r"[a-z0-9]+")
 
 
-def migrations() -> list[tuple[int, str, str]]:
+def migrations() -> list[tuple[int, str, LiteralString]]:
     """(version, name, sql) for every migration shipped with the package, in order."""
-    files = sorted(f for f in resources.files("odcl").joinpath("migrations").iterdir() if f.name.endswith(".sql"))
-    return [(int(f.name.split("_", 1)[0]), f.name[:-4], f.read_text(encoding="utf-8")) for f in files]
+    files = sorted((f for f in resources.files("odcl").joinpath("migrations").iterdir() if f.name.endswith(".sql")), key=lambda f: f.name)
+    # Migration SQL ships inside the package, just like the SQL literals in this module.
+    return [(int(f.name.split("_", 1)[0]), f.name[:-4], cast(LiteralString, f.read_text(encoding="utf-8"))) for f in files]
 
 
 def database_url(dsn: str | None = None) -> str:
     dsn = dsn or os.environ.get("ODCL_DATABASE_URL")
-    require(dsn, "database", "Name the PostgreSQL database: set ODCL_DATABASE_URL or pass --database-url")
+    if not dsn:
+        raise CatalogError("database", "Name the PostgreSQL database: set ODCL_DATABASE_URL or pass --database-url")
     return dsn
 
 
-def connect(dsn: str | None, **options) -> psycopg.Connection:
+def connect(dsn: str | None, **options) -> psycopg.Connection[DictRow]:
     try:
-        return psycopg.connect(database_url(dsn), row_factory=dict_row, **options)
+        return psycopg.Connection[DictRow].connect(database_url(dsn), row_factory=dict_row, **options)
     except psycopg.OperationalError as e:
         raise CatalogError("database", f"Cannot reach the database: {str(e).strip().splitlines()[-1]}") from None
 
@@ -113,7 +117,7 @@ def search_text(body: dict) -> str:
     return " ".join(TOKEN.findall((words + " " + " ".join(body["tags"])).lower()))
 
 
-def _edges(mine: str, other: str) -> str:
+def _edges(mine: LiteralString, other: LiteralString) -> LiteralString:
     """The lineage edges at `reach.key`, for a recursive walk: its derived_from links, found by index, and the edges
     copies of a definition add (the `copies` CTE, read once from copy_edges). `mine` is the column `reach.key` is in."""
     return (f"(SELECT c.{mine} AS near, c.{other} AS far, c.target_revision, c.target_head, false AS copy FROM current_links c "
@@ -193,7 +197,7 @@ class Catalog:
         # would compile it (JIT), which takes far longer than running it, so compilation is off for this connection.
         self.db.execute("SET jit = off")
         try:
-            version = self.db.execute("SELECT max(version) AS version FROM schema_migrations").fetchone()["version"] or 0
+            version = next(self.db.execute("SELECT max(version) AS version FROM schema_migrations"))["version"] or 0
         except psycopg.errors.UndefinedTable:
             version = 0
         latest = migrations()[-1][0]
@@ -243,6 +247,12 @@ class Catalog:
         require(found, "not_found", f"Nothing registered as {name}")
         require(len(found) == 1, "ambiguous", f"{name} could be {' or '.join(found)}; give the full key")
         return found[0]
+
+    def _required_head(self, key: str) -> dict:
+        head = self._head(key)
+        if head is None:
+            raise CatalogError("not_found", f"Nothing registered as {key}")
+        return head
 
     def _head(self, key: str) -> dict | None:
         return self.history.entry(key)
@@ -375,13 +385,14 @@ class Catalog:
         target's current revision, and like `derived_from` keeps that pin while the page itself is unchanged, so the
         catalog can say a target was redefined after the page described it."""
         repository, path = text(p.get("repository"), "repository", 300), text(p.get("path"), "path", 500)
+        assert path is not None
         key = f"document:{repository}/{path}".lower()
         require(DOCUMENT.match(key.removeprefix("document:")), "path", "A document is named by its repository and path: letters, digits, _ - . / and @")
         links: dict[str, dict] = {}
         for d in p.get("describes") or []:
             require(isinstance(d, dict) and d.get("key"), "describes", "describes is a list of {key, section, says}")
             target = self.resolve(str(d["key"]), DESCRIBED)
-            link = links.setdefault(target, {"relation": "describes", "to": target, "revision": self._head(target)["id"], "section": None, "says": None})
+            link = links.setdefault(target, {"relation": "describes", "to": target, "revision": self._required_head(target)["id"], "section": None, "says": None})
             link["section"] = link["section"] or text(d.get("section"), "section", 200, optional=True)
             said = text(d.get("says"), "says", 500, optional=True)
             link["says"] = "; ".join(x for x in (link["says"], said) if x) or None
@@ -443,11 +454,11 @@ class Catalog:
         with self.db.transaction():
             project = self.resolve(project, ("project",))
             self._lock(project)
-            body = self._head(project)["body"]
+            body = self._required_head(project)["body"]
             kept = {link["to"]: link for link in body["links"]}
             for name in keys:
                 key = self.resolve(name, ("table", "column"))
-                kept[key] = {"relation": "uses", "to": key, "revision": self._head(key)["id"],
+                kept[key] = {"relation": "uses", "to": key, "revision": self._required_head(key)["id"],
                              "note": purpose if purpose is not None else kept.get(key, {}).get("note")}
             body["links"] = [kept[k] for k in sorted(kept)]
             return self._write(body)
@@ -457,7 +468,7 @@ class Catalog:
         pinned, note). Links a person recorded stay; the previous version's links are replaced."""
         with self.db.transaction():
             self._lock(project)
-            body = self._head(project)["body"]
+            body = self._required_head(project)["body"]
             kept = {link["to"]: link for link in body["links"] if link.get("via") != "model"}
             for key, revision, note in pins:
                 notes = [kept[key]["note"]] if kept.get(key, {}).get("via") == "model" else []
@@ -607,7 +618,7 @@ class Catalog:
         if direction == "up":
             rows = self.db.execute("SELECT l.target_key AS other, l.target_revision, l.purpose, t.head_revision AS target_head FROM revision_links l "
                                    "JOIN entries t ON t.key = l.target_key WHERE l.source_revision = %s AND l.relation = %s ORDER BY l.target_key",
-                                   (revision or self._head(key)["id"], relation)).fetchall()
+                                   (revision or self._required_head(key)["id"], relation)).fetchall()
         else:
             rows = self.db.execute("SELECT source_key AS other, target_revision, purpose, target_head FROM current_links "
                                    "WHERE target_key = %s AND relation = %s ORDER BY source_key", (key, relation)).fetchall()
@@ -652,7 +663,7 @@ class Catalog:
     def _users(self, key: str) -> list[dict]:
         """Projects that depend on a table or column, each once, by the strongest way it does."""
         kind = key.split(":", 1)[0]
-        table = self._head(key)["body"]["table"] if kind == "column" else key
+        table = self._required_head(key)["body"]["table"] if kind == "column" else key
         reach = [(key, "direct")]
         if kind == "column":
             reach.append((table, "table"))
@@ -661,7 +672,7 @@ class Catalog:
         for node in self._walk(key, "down"):
             reach.append((node["key"], "downstream"))
             if node["kind"] == "column":
-                reach.append((self._head(node["key"])["body"]["table"], "downstream"))
+                reach.append((self._required_head(node["key"])["body"]["table"], "downstream"))
             else:  # a project that uses a column of a table built from this one depends on it too
                 reach += [(column, "downstream") for column in self._columns(node["key"])]
         using: dict[str, list[dict]] = {}
@@ -760,13 +771,13 @@ class Catalog:
 
     def set_created_by(self, table: str, created_by: dict | None) -> dict:
         """Say what created a table or file (a script, a notebook, a query), keeping everything else it says. None clears it."""
-        body = self._head(self.resolve(table, ("table",)))["body"]
+        body = self._required_head(self.resolve(table, ("table",)))["body"]
         return self.put("table", {"path": body["path"], "created_by": created_by or {}}, merge=True)  # {} says it outright: nothing
 
     def set_references(self, column: str, targets: list[str]) -> dict:
         """Say which columns a column's values are drawn from (a foreign key), keeping everything else it says. No
         targets clears them."""
-        body = self._head(self.resolve(column, ("column",)))["body"]
+        body = self._required_head(self.resolve(column, ("column",)))["body"]
         return self.put("column", {"table": body["table"], "name": body["name"], "references": targets}, merge=True)
 
     def _described(self, revision: str) -> list[dict]:
@@ -780,7 +791,7 @@ class Catalog:
         """The documents that describe an entry now, with the part of the page and what it says. A column also gets
         the documents that describe its table. `changed_since`: the entry was redefined after the page described it."""
         key = self.resolve(name, DESCRIBED)
-        body = self._head(key)["body"]
+        body = self._required_head(key)["body"]
         through = [key] + ([body["table"]] if body["kind"] == "column" else [])
         rows = self.db.execute("""SELECT l.*, d.body ->> 'title' AS title, d.body ->> 'doc_kind' AS doc_kind FROM current_links l
                                   JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
@@ -957,14 +968,14 @@ class Catalog:
 
     def set_terms(self, name: str, terms: list[str]) -> dict:
         """Say which glossary terms a table or column means, keeping everything else it says. No terms clears them."""
-        body = self._head(self.resolve(name, ("table", "column")))["body"]
+        body = self._required_head(self.resolve(name, ("table", "column")))["body"]
         where = {"path": body["path"]} if body["kind"] == "table" else {"table": body["table"], "name": body["name"]}
         return self.put(body["kind"], {**where, "terms": [self.resolve(t, ("term",)) for t in terms]}, merge=True)
 
     def set_domain(self, name: str, domain: str | None) -> dict:
         """Put a table, project or term in a domain, keeping everything else it says. None takes it out."""
         key = self.resolve(name, ("table", "project", "term"))
-        body = self._head(key)["body"]
+        body = self._required_head(key)["body"]
         where = {"path": body["path"]} if body["kind"] == "table" else {"name": body["name"]}
         written = self.put(body["kind"], {**where, "domain": self.resolve(domain, ("domain",)) if domain else ""}, merge=True)
         return written
@@ -983,7 +994,7 @@ class Catalog:
     def set_instances(self, definition: str, patterns: list[str]) -> dict:
         """Say which tables are copies of a definition table, by glob patterns over their paths (t-*.sales.orders).
         Each match is linked now, and a table registered later that matches is linked then. No patterns clears them."""
-        body = self._head(self.resolve(definition, ("table",)))["body"]
+        body = self._required_head(self.resolve(definition, ("table",)))["body"]
         return self.put("table", {"path": body["path"], "instances": patterns}, merge=True)
 
     def set_privacy(self, keys: list[str], **fields) -> list[dict]:
@@ -997,7 +1008,7 @@ class Catalog:
         out = []
         with self.db.transaction():
             for name in keys:
-                body = self._head(self.resolve(name, ("table", "column")))["body"]
+                body = self._required_head(self.resolve(name, ("table", "column")))["body"]
                 where = {"path": body["path"]} if body["kind"] == "table" else {"table": body["table"], "name": body["name"]}
                 out.append(self.put(body["kind"], {**where, **said}, merge=True))
         return out
@@ -1042,8 +1053,8 @@ class Catalog:
             "SELECT e.kind, COUNT(*) AS n FROM entries e JOIN revisions r ON r.id = e.head_revision "
             f"WHERE NOT ({retired_sql()} AND e.kind IN ('table', 'column')) "
             "GROUP BY e.kind")})
-        retired = self.db.execute("SELECT COUNT(*) AS n FROM entries e JOIN revisions r ON r.id = e.head_revision "
-                                            f"WHERE e.kind IN ('table', 'column') AND {retired_sql()}").fetchone()["n"]
+        retired = next(self.db.execute("SELECT COUNT(*) AS n FROM entries e JOIN revisions r ON r.id = e.head_revision "
+                                            f"WHERE e.kind IN ('table', 'column') AND {retired_sql()}"))["n"]
         from .impact import impact
         exposed = impact(self)  # what each project is exposed to through what it uses: see odcl.impact
         stale = [{"project": i["project"], "key": i["key"], "severity": i["severity"]} for i in exposed if i["kind"] == "changed"]

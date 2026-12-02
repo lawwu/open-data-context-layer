@@ -64,8 +64,9 @@ class ImportSession:
         if kind is not None:
             return
         withdraw = None
-        if self.tables is not None:
-            withdraw = {"importer": self.importer, "scope": lambda _, body: body["key"] in self.tables, "tables": False}
+        tables = self.tables
+        if tables is not None:
+            withdraw = {"importer": self.importer, "scope": lambda _, body: body["key"] in tables, "tables": False}
         elif self.scope is not None:
             withdraw = {"importer": self.importer, "scope": _in_scope(self.scope)}
         counts = self.catalog.apply(self.entries, merge=self.merge, withdraw=withdraw)

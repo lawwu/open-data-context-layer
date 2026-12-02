@@ -4,6 +4,7 @@
 it field for field.
 """
 import hashlib
+from datetime import datetime
 import json
 from pathlib import Path
 
@@ -226,8 +227,8 @@ def test_the_manifest_writer_hashes_the_artifact_it_describes(tmp_path):
                              artifact_uri="gs://demo-models/staffing/v17/model.bin", artifact_path=artifact, generation="1788318000000000")
     assert written == load("training_manifest.json")
     with pytest.raises(ValueError):
-        manifest.build(**{**dict(model="m", version="v", pipeline_run="p", task="t", training_commit=None, prediction_cutoff=None,
-                                 dataset_version="d", artifact_uri="u", artifact_path=artifact, generation="1"), "inputs": [{"field": "x", "role": "guess"}]})
+        manifest.build(model="m", version="v", pipeline_run="p", task="t", training_commit=None, prediction_cutoff=None,
+                                 dataset_version="d", artifact_uri="u", artifact_path=artifact, generation="1", inputs=[{"field": "x", "role": "guess"}])
 
 
 def test_the_command_line_imports_a_build_and_explains_the_model(database, monkeypatch, capsys, tmp_path):
@@ -258,14 +259,15 @@ def test_the_real_client_reads_the_regional_endpoint_and_cloud_storage():
     client = vertex.Client(session, "us-central1")
     client.get("projects/p/locations/us-central1/pipelineJobs/j")
     assert session.get.call_args.args[0] == "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/pipelineJobs/j"
-    assert client.object("gs://bucket/dir/model.bin")["generation"] == "5"
+    metadata = client.object("gs://bucket/dir/model.bin")
+    assert metadata is not None and metadata["generation"] == "5"
     assert session.get.call_args.args[0] == "https://storage.googleapis.com/storage/v1/b/bucket/o/dir%2Fmodel.bin"
     assert client.read("gs://bucket/dir/model.bin", "5") == b"abc"
     assert session.get.call_args.kwargs["params"] == {"alt": "media", "generation": "5"}
 
     session.get.side_effect = [Mock(ok=True, json=Mock(return_value={"pipelineJobs": [{"name": "a"}], "nextPageToken": "t"})),
                                Mock(ok=True, json=Mock(return_value={"pipelineJobs": [{"name": "b"}]}))]
-    assert [j["name"] for j in client.pipeline_jobs("p", vertex._time("2026-10-01T00:00:00Z"))] == ["a", "b"]  # every page
+    assert [j["name"] for j in client.pipeline_jobs("p", datetime.fromisoformat("2026-10-01T00:00:00Z"))] == ["a", "b"]  # every page
     assert session.get.call_args.args[0] == "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/pipelineJobs"
     assert session.get.call_args.kwargs["params"]["filter"] == 'create_time>"2026-10-01T00:00:00Z"' and session.get.call_args.kwargs["params"]["pageToken"] == "t"
 
@@ -501,8 +503,9 @@ def test_a_run_is_discovered_and_its_proposed_manifest_imports_once_its_files_ar
     assert draft["ready"] and draft["review"] == [] and draft["missing"] == []
     assert vertex.import_build(catalog, draft["manifest"], client=client)["change"] == "added"  # the draft passes every check
 
-    client.pipeline_jobs = lambda project, since: [job, {"name": "projects/workforce-demo/locations/us-central1/pipelineJobs/other", "state": "PIPELINE_STATE_RUNNING"}]
-    found = {r["pipeline_run"]: r["model_versions"] for r in discover.runs(catalog, client, "workforce-demo", vertex._time("2026-10-01T00:00:00Z"))}
+    other = {"name": "projects/workforce-demo/locations/us-central1/pipelineJobs/other", "state": "PIPELINE_STATE_RUNNING"}
+    monkeypatch.setattr(client, "pipeline_jobs", lambda project, since: [job, other], raising=False)
+    found = {r["pipeline_run"]: r["model_versions"] for r in discover.runs(catalog, client, "workforce-demo", datetime.fromisoformat("2026-10-01T00:00:00Z"))}
     assert found == {job["name"]: ["staffing-forecast v20"], "projects/workforce-demo/locations/us-central1/pipelineJobs/other": []}
 
     bare = json.loads(json.dumps(FILE_JOB))  # no Model output and no metadata.json: everything to fill in is named

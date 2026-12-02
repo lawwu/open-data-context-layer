@@ -82,7 +82,7 @@ def column_parents(column: str, sql: str, dialect, schema: dict) -> tuple[str | 
     tree = parse(sql, dialect)
     if tree is None:
         raise ValueError("The SQL is not one query sqlglot can read")
-    node = lineage(column, tree.copy(), schema=schema or None, dialect=dialect)
+    node = lineage(column, tree.copy(), schema=schema or {}, dialect=dialect)
     nodes = list(node.walk())
     expression = as_written(column, sql, dialect)
     if expression is None:  # a column reached through `*` has no select item of its own
@@ -93,9 +93,9 @@ def column_parents(column: str, sql: str, dialect, schema: dict) -> tuple[str | 
     # nothing traced: the select that computes the column from no input column (a COUNT(*)), if it reads one relation
     computing = next((n.source for n in nodes if isinstance(n.source, exp.Select) and not n.expression.find(exp.Column)), None)
     read = _relations(computing) if computing is not None else []
-    if len(read) != 1:
+    if computing is None or len(read) != 1:
         return expression, [], False
-    used = {c.name.lower() for clause in ("where", "group") if computing.args.get(clause) for c in computing.args[clause].find_all(exp.Column)}
+    used = {c.name.lower() for clause in ("where", "group") if (condition := computing.args.get(clause)) for c in condition.find_all(exp.Column)}
     return expression, sorted({pair for name in used for pair in _real(tree, read[0], name, dialect, schema)}), False
 
 
@@ -126,7 +126,7 @@ def _real(tree, table, column: str, dialect, schema, depth: int = 0) -> set[tupl
     clause = "with_" if "with_" in exp.Select.arg_types else "with"  # sqlglot 30 renamed it
     follow.set(clause, ctes[table.name.lower()].parent.copy())  # the WITH that defines it, wherever it sits
     try:
-        nodes = list(lineage(column, follow, schema=schema or None, dialect=dialect).walk())
+        nodes = list(lineage(column, follow, schema=schema or {}, dialect=dialect).walk())
     except Exception:  # noqa: BLE001 - a column that cannot be followed through the CTE is not traced
         return set()
     return {pair for n in nodes if isinstance(n.source, exp.Table) for pair in _real(tree, n.source, n.name.split(".")[-1], dialect, schema, depth + 1)}

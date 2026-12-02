@@ -152,7 +152,7 @@ def test_a_request_that_breaks_something_gets_an_answer(served):
 class Redirecting(BaseHTTPRequestHandler):
     target = ""
 
-    def log_message(self, *args):
+    def log_message(self, format, *args):
         pass
 
     def do_POST(self):  # noqa: N802
@@ -168,7 +168,7 @@ def test_a_webhook_that_redirects_is_a_failed_delivery_and_is_not_followed(monke
     hits = []
 
     class Inside(BaseHTTPRequestHandler):
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
         def do_GET(self):  # noqa: N802
@@ -199,7 +199,7 @@ def test_a_server_that_redirects_does_not_get_the_token_sent_on(monkeypatch):
     seen = []
 
     class Elsewhere(BaseHTTPRequestHandler):
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
         def do_GET(self):  # noqa: N802

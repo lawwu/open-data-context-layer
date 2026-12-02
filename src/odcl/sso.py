@@ -15,6 +15,7 @@ import os
 import secrets
 import threading
 import urllib.parse
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 

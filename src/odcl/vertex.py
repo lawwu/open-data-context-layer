@@ -9,6 +9,7 @@ Reads are free: `pipelineJobs.get` and Cloud Storage object reads.
 """
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import re
@@ -28,6 +29,13 @@ MAX_HASHED = 512 * 1024 * 1024  # an artifact larger than this is checked by gen
 REQUIRED = ("schema_version", "model", "version", "pipeline_run", "task", "dataset_version", "inputs", "artifact")
 
 
+def split_gcs(uri: str) -> tuple[str, str]:
+    match = GCS.match(uri)
+    if match is None:
+        raise CatalogError("files", f"Expected gs://bucket/path, got {uri!r}")
+    return match[1], match[2]
+
+
 class Client:
     """The Vertex AI and Cloud Storage reads, over an authorized HTTP session."""
 
@@ -45,7 +53,7 @@ class Client:
     def get(self, name: str) -> dict:
         return self._get(f"https://{self.location}-aiplatform.googleapis.com/v1/{name}").json()
 
-    def pipeline_jobs(self, project: str, since: datetime) -> list[dict]:
+    def pipeline_jobs(self, project: str, since: datetime) -> builtins.list[dict]:
         """The pipeline jobs created in a project and this client's location since a time, newest first (pipelineJobs.list)."""
         found, token = [], None
         while True:
@@ -59,13 +67,13 @@ class Client:
 
     def object(self, uri: str, missing_ok: bool = False) -> dict | None:
         """An object's metadata, or None when `missing_ok` and it is not there."""
-        bucket, path = GCS.match(uri).groups()
+        bucket, path = split_gcs(uri)
         found = self._get(f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(path, safe='')}", missing_ok=missing_ok)
         return found.json() if found is not None else None
 
-    def list(self, prefix: str) -> list[dict]:
+    def list(self, prefix: str) -> builtins.list[dict]:
         """Every object whose name starts with the path of `prefix`, following page tokens."""
-        bucket, path = GCS.match(prefix).groups()
+        bucket, path = split_gcs(prefix)
         found, token = [], None
         while True:
             page = self._get(f"https://storage.googleapis.com/storage/v1/b/{bucket}/o", prefix=path,
@@ -81,7 +89,7 @@ class Client:
         return self._get(f"https://bigquery.googleapis.com/bigquery/v2/projects/{quote(project, safe='')}/jobs/{quote(job_id, safe='')}",
                          location=location).json()
 
-    def jobs(self, project: str, min_ms: int, max_ms: int) -> list[dict]:
+    def jobs(self, project: str, min_ms: int, max_ms: int) -> builtins.list[dict]:
         """Every user's finished jobs in `project` created between two times, with their SQL (jobs.list)."""
         found, token = [], None
         while True:
@@ -95,12 +103,12 @@ class Client:
 
     def tail(self, uri: str, generation: str, size: int) -> bytes:
         """The last `size` bytes of one generation of an object."""
-        bucket, path = GCS.match(uri).groups()
+        bucket, path = split_gcs(uri)
         return self._get(f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(path, safe='')}", headers={"Range": f"bytes=-{size}"},
                          alt="media", generation=generation).content
 
     def read(self, uri: str, generation: str) -> bytes:
-        bucket, path = GCS.match(uri).groups()
+        bucket, path = split_gcs(uri)
         return self._get(f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(path, safe='')}", alt="media", generation=generation).content
 
 
@@ -117,8 +125,12 @@ def client(location: str) -> Client:
 def read_manifest(source: str, client: Client | None = None) -> dict:
     """A manifest from a local file or a gs:// object."""
     if source.startswith("gs://"):
-        require(client is not None, "manifest", "Reading a manifest from Cloud Storage needs a client")
-        return json.loads(client.read(source, client.object(source)["generation"]))
+        if client is None:
+            raise CatalogError("manifest", "Reading a manifest from Cloud Storage needs a client")
+        metadata = client.object(source)
+        if metadata is None:
+            raise CatalogError("manifest", f"Object {source} does not exist")
+        return json.loads(client.read(source, metadata["generation"]))
     with open(source, encoding="utf-8") as f:
         return json.load(f)
 
@@ -128,14 +140,14 @@ def _time(value: str | None) -> datetime | None:
 
 
 def _execution(db, row: dict) -> int:
-    return db.execute(f"""
+    return next(db.execute(f"""
         INSERT INTO executions (system, native_key, kind, parent_id, state, started_at, ended_at, evidence)
         VALUES ('vertex', %(native_key)s, %(kind)s, %(parent_id)s, %(state)s, %(started_at)s, %(ended_at)s, %(evidence)s)
         ON CONFLICT (system, native_key) DO UPDATE SET
           state = {runs.hold_finished('vertex')},
           started_at = COALESCE(executions.started_at, excluded.started_at), ended_at = COALESCE(executions.ended_at, excluded.ended_at),
           evidence = excluded.evidence || executions.evidence, observed_at = now()
-        RETURNING id""", row).fetchone()["id"]
+        RETURNING id""", row))["id"]
 
 
 def import_build(catalog: Catalog, manifest: dict, *, client) -> dict:
@@ -184,8 +196,9 @@ def import_build(catalog: Catalog, manifest: dict, *, client) -> dict:
     db = catalog.db
     reference = reference_key(manifest["dataset_version"])
     data = db.execute("SELECT id, kind, verification FROM dataset_versions WHERE reference = %s", (reference,)).fetchone()
-    require(data, "missing_dependency", f"No dataset version {reference} is recorded. Record the build's handoff (odcl handoff) or the files it read "
-                                        "(odcl record dataset-files), then import again")
+    if not data:
+        raise CatalogError("missing_dependency", f"No dataset version {reference} is recorded. Record the build's handoff (odcl handoff) or the files it read "
+                           "(odcl record dataset-files), then import again")
     if data["kind"] == "gcs_files":  # the files must still be the bytes recorded, or the model cannot be shown to have read them
         changed = []
         for o in db.execute("SELECT uri, generation FROM dataset_version_objects WHERE dataset_version_id = %s ORDER BY uri", (data["id"],)).fetchall():
@@ -214,12 +227,12 @@ def import_build(catalog: Catalog, manifest: dict, *, client) -> dict:
             catalog.put("project", {"name": model, "description": f"Model {model}, trained in Vertex AI Pipelines",
                                     "source": {"vertex": {"created_by": "the import of its first model version"}}})
         producer = record_task(db, job, task, manifest["pipeline_run"], manifest["task"])
-        build = db.execute("""
+        build = next(db.execute("""
             INSERT INTO model_builds (project_key, version, producing_execution, dataset_version_id, artifact_uri, artifact_generation, artifact_sha256,
                                       training_commit, prediction_cutoff, manifest, manifest_sha256, recorded_by)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
             (project, version, producer, data["id"], artifact["uri"], str(stored.get("generation")), artifact["sha256"], manifest.get("training_commit"),
-             _time(manifest.get("prediction_cutoff")), Jsonb(manifest), said, catalog.actor)).fetchone()["id"]
+             _time(manifest.get("prediction_cutoff")), Jsonb(manifest), said, catalog.actor)))["id"]
         with db.cursor() as cursor:
             cursor.executemany("INSERT INTO build_inputs (build_id, role, field, position, dataset_version_id, field_path) VALUES (%s, %s, %s, %s, %s, %s)",
                                [(build, i["role"], i["field"], i.get("position"), data["id"], i["field"].lower()) for i in manifest["inputs"]])
@@ -266,7 +279,8 @@ def rely(catalog: Catalog, name: str, version: str, documents: list[str], why: s
     require(documents, "relied_on", "Name at least one document")
     row = catalog.db.execute("""SELECT b.id, t.ended_at FROM model_builds b JOIN executions t ON t.id = b.producing_execution
                                 WHERE b.project_key = %s AND b.version = %s""", (f"project:{name.strip().lower()}", str(version))).fetchone()
-    require(row, "not_found", f"No build of {name} {version} is recorded")
+    if not row:
+        raise CatalogError("not_found", f"No build of {name} {version} is recorded")
     pins = [_pin_document(catalog, {"document": d, "why": why}, row["ended_at"]) for d in documents]
     with catalog.db.transaction():
         _record_relied_on(catalog, row["id"], pins)
@@ -284,7 +298,8 @@ def relied_on(catalog: Catalog, build: int) -> list[dict]:
 
 def task_detail(job: dict, pipeline_run: str, name: str) -> dict:
     task = next((t for t in (job.get("jobDetail") or {}).get("taskDetails") or [] if t.get("taskName") == name), None)
-    require(task, "task_not_found", f"{pipeline_run} has no task named {name}")
+    if not task:
+        raise CatalogError("task_not_found", f"{pipeline_run} has no task named {name}")
     return task
 
 
@@ -292,7 +307,8 @@ def run_window(job: dict, pipeline_run: str, task: str | None = None) -> tuple[d
     """When a pipeline run, or one of its tasks, ran: (start, end). End is None while it is still running."""
     found = task_detail(job, pipeline_run, task) if task else job
     start = _time(found.get("startTime") or found.get("createTime"))
-    require(start, "pipeline_run", f"{task or pipeline_run} reports no start time yet")
+    if not start:
+        raise CatalogError("pipeline_run", f"{task or pipeline_run} reports no start time yet")
     return start, _time(found.get("endTime"))
 
 
@@ -313,6 +329,7 @@ def _record_use(catalog: Catalog, build: int) -> None:
     db = catalog.db
     row = db.execute("""SELECT b.project_key, b.version, t.ended_at FROM model_builds b JOIN executions t ON t.id = b.producing_execution
                         WHERE b.id = %s""", (build,)).fetchone()
+    assert row is not None  # build was recorded in this transaction
     later = db.execute("""SELECT 1 FROM model_builds b JOIN executions t ON t.id = b.producing_execution
                           WHERE b.project_key = %s AND b.id <> %s AND t.ended_at > %s""", (row["project_key"], build, row["ended_at"])).fetchone() \
         if row["ended_at"] else None
@@ -371,7 +388,8 @@ def explain_model(catalog: Catalog, name: str, version: str) -> dict:
     row = db.execute("""SELECT b.*, d.reference, t.native_key AS execution, t.evidence AS task, t.ended_at AS trained_at FROM model_builds b
                         JOIN dataset_versions d ON d.id = b.dataset_version_id JOIN executions t ON t.id = b.producing_execution
                         WHERE b.project_key = %s AND b.version = %s""", (f"project:{name.strip().lower()}", str(version))).fetchone()
-    require(row, "not_found", f"No build of {name} {version} is recorded. Import its training manifest with odcl import --vertex-manifest")
+    if not row:
+        raise CatalogError("not_found", f"No build of {name} {version} is recorded. Import its training manifest with odcl import --vertex-manifest")
     data = explain_dataset(catalog, row["reference"])
     columns = {c["field"]: c for c in data["columns"]}
     manifest = row["manifest"]

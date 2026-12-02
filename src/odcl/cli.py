@@ -83,11 +83,12 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _serve(args) -> int:
-    from .server import make_server
+    from .server import Handler, make_server
     server = make_server(args.database_url, host=args.host, port=args.port, actor=args.actor, accept_lineage=args.accept_lineage,
                          require_sign_in=args.require_sign_in)
     host, port = server.server_address[:2]
     handler = server.RequestHandlerClass
+    assert isinstance(handler, type) and issubclass(handler, Handler)
     print(f"odcl: serving the catalog at http://{host}:{port}/" + ("  (accepting OpenLineage events at /api/v1/lineage)" if args.accept_lineage else "")
           + (f"\nodcl: single sign-on: {handler.sso.issuer}" if handler.sso else "\nodcl: reads need an API token" if handler.require_sign_in
              else "\nodcl: anyone who reaches this server can read the catalog; writes need an API token")
@@ -113,10 +114,10 @@ def main(argv=None) -> int:
             return _serve(args)
         token = os.environ.get("ODCL_TOKEN") or None
         server = args.via_server or os.environ.get("ODCL_SERVER") or None
-        if args.command == "mcp" and (args.server or server):
+        if args.command == "mcp" and (remote := args.server or server):
             from .mcp import Remote
             from .mcp import main as serve
-            return serve(Remote(args.server or server, token), args.allow_writes)
+            return serve(Remote(remote, token), args.allow_writes)
         if server:  # through an odcl serve: no database credentials here, and writes are recorded as the token's user
             from .mcp import Remote
             op = operation(args.op)

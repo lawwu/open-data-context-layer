@@ -48,9 +48,9 @@ def body_changes(before: dict | None, after: dict | None) -> list[dict]:
     alive = lambda body: body is not None and not body.get("retired")
     if not alive(before) and not alive(after):
         return []
-    if not alive(before):
+    if before is None or before.get("retired"):
         return [{"field": None, "change": "revived" if before else "added", "severity": "additive", "before": None, "after": None}]
-    if not alive(after):
+    if after is None or after.get("retired"):
         what = "retired" if after else "removed"
         return [{"field": None, "change": what, "severity": "breaking", "before": None, "after": None}]
     out = []

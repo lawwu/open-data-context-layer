@@ -4,6 +4,7 @@ import json
 import re
 import threading
 import urllib.parse
+import urllib.error
 import urllib.request
 
 import pytest
@@ -29,10 +30,11 @@ def test_every_operation_runs_with_exactly_its_params(op):
 
 def test_each_adapter_offers_what_the_table_says():
     commands = {op.cli for op in OPERATIONS if op.cli}
-    subparsers = parser()._subparsers._group_actions[0].choices
+    from argparse import _SubParsersAction
+    subparsers = next(a.choices for a in parser()._actions if isinstance(a, _SubParsersAction))
     found = set()
     for name, sub in subparsers.items():
-        nested = [a for a in sub._actions if a.__class__.__name__ == "_SubParsersAction"]
+        nested = [a for a in sub._actions if isinstance(a, _SubParsersAction)]
         found |= {f"{name} {inner}" for inner in nested[0].choices} if nested else {name}
     assert commands == found - {"migrate", "serve", "mcp"}
     assert sorted((m, re.sub(r"\(\?P<(\w+)>[^)]*\)", r"{\1}", p)) for m, p, _, _ in ROUTES) == sorted(

@@ -156,6 +156,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.sso and self.sso.redirect_uri:
             url = urlsplit(self.sso.redirect_uri)
             return f"{url.scheme}://{url.netloc}"
+        assert isinstance(self.server, ThreadingHTTPServer)
         return f"http://{self.headers.get('Host') or '%s:%s' % self.server.server_address[:2]}"
 
     def _same_origin(self, origin: str | None) -> bool:
