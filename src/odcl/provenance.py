@@ -60,7 +60,9 @@ def describe(what: str | None, *, kind: str | None = None, command: str | None =
         out["url"] = f"{base}/blob/{out['commit']}/{out['path']}"
     name = (out.get("path") or out.get("url") or "").lower().split("?")[0]
     out["kind"] = kind or ("notebook" if name.endswith(".ipynb") else "script" if name.endswith(SCRIPTS) else "query" if command and not what else "other")
-    return check({k: v for k, v in out.items() if v not in (None, "")})
+    checked = check({k: v for k, v in out.items() if v not in (None, "")})
+    assert checked is not None  # describe always supplies a kind
+    return checked
 
 
 def _dirty(path: Path) -> bool:

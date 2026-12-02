@@ -10,10 +10,12 @@ entry said at a time, what changed between two points, when a project began usin
 """
 from __future__ import annotations
 
+from typing import LiteralString
+
 from datetime import datetime
 
 
-def retired_sql(revision: str = "r") -> str:
+def retired_sql(revision: LiteralString = "r") -> LiteralString:
     """Whether a revision's body says retired, as SQL: the value, as Python's body.get("retired") reads it. A document
     keeps "retired": false, so asking whether the key is there (body ? 'retired') would call every live page retired."""
     return f"COALESCE(({revision}.body ->> 'retired')::boolean, false)"
@@ -84,12 +86,12 @@ class History:
 
     def newest_touching(self, key: str) -> str:
         """The id of the newest revision of an entry or, for a table, of it and its columns: the state a table is in."""
-        return self.db.execute("""SELECT id FROM revisions WHERE entry_key = %s OR (body ->> 'kind' = 'column' AND body ->> 'table' = %s)
-                                  ORDER BY seq DESC LIMIT 1""", (key, key)).fetchone()["id"]
+        return next(self.db.execute("""SELECT id FROM revisions WHERE entry_key = %s OR (body ->> 'kind' = 'column' AND body ->> 'table' = %s)
+                                  ORDER BY seq DESC LIMIT 1""", (key, key)))["id"]
 
     # ---- points in the order of all revisions -------------------------------------------------------------------
     def now(self) -> int:
-        return self.db.execute("SELECT max(seq) AS seq FROM revisions").fetchone()["seq"] or 0
+        return next(self.db.execute("SELECT max(seq) AS seq FROM revisions"))["seq"] or 0
 
     def point(self, revision: str) -> int | None:
         """Where a revision, of any entry, sits in the order of all revisions; None when there is no such revision."""
@@ -98,7 +100,7 @@ class History:
 
     def point_at(self, when: datetime) -> int:
         """The newest point at or before a time; 0 before anything was registered."""
-        return self.db.execute("SELECT max(seq) AS seq FROM revisions WHERE recorded_at <= %s", (when,)).fetchone()["seq"] or 0
+        return next(self.db.execute("SELECT max(seq) AS seq FROM revisions WHERE recorded_at <= %s", (when,)))["seq"] or 0
 
     # ---- what a revision pinned ---------------------------------------------------------------------------------
     def links(self, revision: str, relation: str) -> list[dict]:

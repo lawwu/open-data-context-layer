@@ -195,7 +195,8 @@ def ingest(catalog: Catalog, event: dict) -> dict:
         datasets, inputs, outputs, job = [_Dataset(event["dataset"], "dataset")], [_Dataset(event["dataset"], "dataset")], [], None
     else:
         job = event.get("job")
-        require(isinstance(job, dict), "openlineage", "job is an object with a namespace and a name")
+        if not isinstance(job, dict):
+            raise CatalogError("openlineage", "job is an object with a namespace and a name")
         job = f"{_text(job.get('namespace'), 'job.namespace')}/{_text(job.get('name'), 'job.name')}"
         raw_in, raw_out = event.get("inputs") or [], event.get("outputs") or []
         require(isinstance(raw_in, list) and isinstance(raw_out, list) and len(raw_in) + len(raw_out) <= LIMIT, "openlineage",
@@ -217,6 +218,8 @@ def ingest(catalog: Catalog, event: dict) -> dict:
                     "entries": {"added": 0, "changed": 0, "unchanged": 0}}
         counts = catalog.apply(entries, merge=True)
         if run is not None:
+            if job is None or state is None:
+                raise CatalogError("openlineage", "A run event needs a job and an event type")
             state = _record_run(db, run_id, run, state, at, job, inputs, outputs, shape)
     return {"run": run_id if run is not None else None, "state": state, "job": job, "change": "recorded", "entries": counts}
 

@@ -14,6 +14,12 @@ from mcp import Client
 DBT = Path(__file__).parent / "fixtures" / "dbt_medallion" / "target"
 
 
+def result_text(result):
+    part = result.content[0]
+    assert part.type == "text"
+    return part.text
+
+
 def test_an_assistant_finds_data_and_records_use_over_mcp(database):
     async def session():
         with Catalog(database, actor="assistant") as catalog:
@@ -21,17 +27,17 @@ def test_an_assistant_finds_data_and_records_use_over_mcp(database):
             async with Client(build(Tools(catalog))) as reader:
                 names = [t.name for t in (await reader.list_tools()).tools]
                 assert names == ["find_data", "get_entry", "trace_lineage", "documents_for", "used_by", "what_changed", "project_uses"]  # no writes unless allowed
-                found = json.loads((await reader.call_tool("find_data", {"query": "tenure"})).content[0].text)
+                found = json.loads(result_text(await reader.call_tool("find_data", {"query": "tenure"})))
                 assert found["results"][0]["key"].endswith("tenure_months")
                 refused = await reader.call_tool("record_use", {"project": "p", "keys": ["x"]})
-                assert refused.is_error and "writes are off" in refused.content[0].text
+                assert refused.is_error and "writes are off" in result_text(refused)
             async with Client(build(Tools(catalog, allow_writes=True))) as writer:
                 await writer.call_tool("register_project", {"name": "churn-model", "description": "Predict churn"})
                 key = found["results"][0]["key"]
                 used = await writer.call_tool("record_use", {"project": "churn-model", "keys": [key], "purpose": "a feature"})
                 assert not used.is_error
-                by = json.loads((await writer.call_tool("used_by", {"key": key})).content[0].text)
+                by = json.loads(result_text(await writer.call_tool("used_by", {"key": key})))
                 assert [p["project"] for p in by["projects"]] == ["project:churn-model"]
                 wrong = await writer.call_tool("used_by", {"key": "nothing.here", "extra": 1})
-                assert wrong.is_error and "takes no argument extra" in wrong.content[0].text
+                assert wrong.is_error and "takes no argument extra" in result_text(wrong)
     anyio.run(session)

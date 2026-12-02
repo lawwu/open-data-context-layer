@@ -65,6 +65,14 @@ def test_a_renamed_column_is_traced_to_its_source_through_the_export_job(catalog
     assert any("is_train" in m and "not output" in m for m in trace["missing"])
 
 
+def test_export_binds_when_the_files_have_no_creation_timestamp(catalog):
+    result = record(catalog, client(created=None), export_jobs=[REF])
+
+    assert result["exported_by"] == [REF]
+    [job] = builds.explain_dataset(catalog, FILE_SET)["exported_by"]
+    assert (job["job"], job["files"], job["rows"]) == (REF, 3, 6)
+
+
 def test_a_definition_recorded_before_the_job_ran_is_the_one_pinned(catalog):
     later = export_job(created="2099-01-01T00:00:00Z")
     record(catalog, client(later, created="2099-01-01T01:00:00Z"), export_jobs=[REF])

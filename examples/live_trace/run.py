@@ -1,8 +1,12 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["google-auth", "requests", "google-cloud-bigquery>=3.25", "google-cloud-storage>=2.18", "kfp>=2.7,<3", "pyarrow>=18"]
+# ///
 """Run the live trace test: a real Dataform build, a snapshot handoff, and a Vertex AI training run that reads it.
 
-    ODCL_LIVE_PROJECT=my-sandbox-project python examples/live_trace/run.py dataform
-    ODCL_LIVE_PROJECT=my-sandbox-project uv run --with "kfp>=2.7,<3" python examples/live_trace/run.py vertex SNAPSHOT_REFERENCE VERSION
-    ODCL_LIVE_PROJECT=my-sandbox-project uv run --with "kfp>=2.7,<3" python examples/live_trace/run.py files SNAPSHOT_REFERENCE VERSION
+    ODCL_LIVE_PROJECT=my-sandbox-project uv run examples/live_trace/run.py dataform
+    ODCL_LIVE_PROJECT=my-sandbox-project uv run examples/live_trace/run.py vertex SNAPSHOT_REFERENCE VERSION
+    ODCL_LIVE_PROJECT=my-sandbox-project uv run examples/live_trace/run.py files SNAPSHOT_REFERENCE VERSION
 
 `dataform` writes 20 synthetic rows, runs the Dataform project in `dataform/` once as the test service account, and
 takes a uniquely named snapshot of the table it built. `vertex` trains a trivial model on that snapshot in a

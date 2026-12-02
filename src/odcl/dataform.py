@@ -68,6 +68,13 @@ def fqn(target: dict | None) -> str | None:
     return ".".join(target[k] for k in ("database", "schema", "name") if target.get(k)).lower() if target else None
 
 
+def required_target(target: dict) -> str:
+    name = fqn(target)
+    if not name:
+        raise CatalogError("target", "A Dataform target needs a name")
+    return name
+
+
 def _time(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
@@ -127,15 +134,15 @@ class Definitions:
 
     def declaration(self, action: dict) -> None:
         described = (action["declaration"].get("relationDescriptor") or {})
-        self.table(fqn(action["target"]), {"description": (described.get("description") or "")[:4000] or None,
+        self.table(required_target(action["target"]), {"description": (described.get("description") or "")[:4000] or None,
                                            "source": {self.importer: {"repository": self.repository, "file": action.get("filePath"), "declared": True}}})
 
     def relation(self, action: dict) -> None:
-        relation, target = action["relation"], fqn(action["target"])
+        relation, target = action["relation"], required_target(action["target"])
         sql = relation.get("selectQuery") or ""
         described = relation.get("relationDescriptor") or {}
         notes = {".".join(c.get("path") or []).lower(): c.get("description") for c in described.get("columns") or []}
-        reads = sorted({*(fqn(t) for t in relation.get("dependencyTargets") or []), *lineage.tables(sql, self.dialect)} - {target})
+        reads = sorted({*(required_target(t) for t in relation.get("dependencyTargets") or []), *lineage.tables(sql, self.dialect)} - {target})
         for table in reads:
             self.table(table)
         self.table(target, {
@@ -179,7 +186,7 @@ def definition_entries(catalog: Catalog, repository: str, compiled: list[dict], 
     for action in compiled:
         if action.get("declaration") and action.get("target"):
             out.declaration(action)
-    relations = {fqn(a["target"]): a for a in compiled if a.get("relation") and a.get("target")}
+    relations = {required_target(a["target"]): a for a in compiled if a.get("relation") and a.get("target")}
     done: set[str] = set()
 
     def visit(target: str, path: tuple = ()):
@@ -187,7 +194,7 @@ def definition_entries(catalog: Catalog, repository: str, compiled: list[dict], 
             return
         for dependency in relations[target]["relation"].get("dependencyTargets") or []:
             if fqn(dependency) in relations:
-                visit(fqn(dependency), (*path, target))
+                visit(required_target(dependency), (*path, target))
         done.add(target)
         out.relation(relations[target])
     for target in sorted(relations):
@@ -198,7 +205,7 @@ def definition_entries(catalog: Catalog, repository: str, compiled: list[dict], 
 # ---- executions ----------------------------------------------------------------------------------------------
 def _execution(db, row: dict) -> int:
     """Insert or refresh one run. A run that has finished keeps its outcome; a pinned definition is never replaced."""
-    return db.execute(f"""
+    return next(db.execute(f"""
         INSERT INTO executions (system, native_key, kind, parent_id, definition_revision, state, started_at, ended_at,
                                 job_project, job_location, job_id, evidence)
         VALUES ('dataform', %(native_key)s, %(kind)s, %(parent_id)s, %(definition_revision)s, %(state)s, %(started_at)s, %(ended_at)s,
@@ -213,7 +220,7 @@ def _execution(db, row: dict) -> int:
           definition_revision = COALESCE(executions.definition_revision, excluded.definition_revision),
           evidence = excluded.evidence || executions.evidence,
           observed_at = now()
-        RETURNING id""", row).fetchone()["id"]
+        RETURNING id""", row))["id"]
 
 
 def import_invocation(catalog: Catalog, name: str, *, client) -> dict:
@@ -225,7 +232,8 @@ def import_invocation(catalog: Catalog, name: str, *, client) -> dict:
     catalog.allow("importer")
     from psycopg.types.json import Jsonb
     found = NAME.match(name or "")
-    require(found, "invocation", "Name an invocation as projects/P/locations/L/repositories/R/workflowInvocations/I")
+    if not found:
+        raise CatalogError("invocation", "Name an invocation as projects/P/locations/L/repositories/R/workflowInvocations/I")
     project, repository = found.group(1), name.split("/workflowInvocations/")[0]
     invocation = client.get(name)
     actions = client.query(name, "workflowInvocationActions")
@@ -240,12 +248,12 @@ def import_invocation(catalog: Catalog, name: str, *, client) -> dict:
     db = catalog.db
     with db.transaction():
         catalog._lock(repository)
-        newest = db.execute("""SELECT max((evidence ->> 'compiled_at')::timestamptz) AS at FROM executions
+        newest = next(db.execute("""SELECT max((evidence ->> 'compiled_at')::timestamptz) AS at FROM executions
                                WHERE system = 'dataform' AND kind = 'invocation' AND evidence ->> 'repository' = %s AND native_key <> %s""",
-                            (repository, name)).fetchone()["at"]
+                            (repository, name)))["at"]
         current = newest is None or compiled_at is None or compiled_at >= newest
         definitions = definition_entries(catalog, repository, compiled) if current else None
-        if current:
+        if definitions is not None:
             with catalog.importing("dataform", scope={"repository": repository}) as imp:
                 imp.extend(definitions.entries)
                 imp.unresolved(*definitions.unresolved)
@@ -264,8 +272,8 @@ def import_invocation(catalog: Catalog, name: str, *, client) -> dict:
             if not target:
                 continue
             timing, job = action.get("invocationTiming") or {}, (action.get("bigqueryAction") or {}).get("jobId")
-            pinned, head = {}, catalog.history.head(f"table:{target}") if current and target in definitions.traced else None
-            if head:
+            pinned, head = {}, catalog.history.head(f"table:{target}") if definitions is not None and target in definitions.traced else None
+            if head and definitions is not None:
                 pinned = {"definition_revision": head, "columns": {
                     column: {"key": f"column:{target}.{column}", "revision": catalog.history.head(f"column:{target}.{column}"), "lineage": status}
                     for column, status in definitions.traced[target].items()}}
@@ -279,4 +287,4 @@ def import_invocation(catalog: Catalog, name: str, *, client) -> dict:
                                    **({"columns": pinned["columns"]} if pinned else {})})})
             recorded.append({"target": target, "state": action.get("state"), "outcome": runs.outcome("dataform", action.get("state")), "job_id": job})
     return {**counts, "invocation": name, "compilation_result": compilation_name, "commit": commit,
-            "definitions": "applied" if current else "kept newer", "actions": recorded, "untraced": definitions.unreadable if current else []}
+            "definitions": "applied" if current else "kept newer", "actions": recorded, "untraced": definitions.unreadable if definitions is not None else []}

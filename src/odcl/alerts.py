@@ -16,6 +16,8 @@ $ODCL_SMTP_FROM). With $ODCL_PUBLIC_URL, each alert links to the entry's page.
 """
 from __future__ import annotations
 
+from typing import LiteralString
+
 import json
 import os
 import re
@@ -69,10 +71,11 @@ def subscribe(catalog: Catalog, *, project: str | None = None, owner: str | None
     row = catalog.db.execute("""INSERT INTO alert_subscriptions (scope, target, channel, address, min_severity, created_by)
                                 VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
                              (scope, target, channel, _address(channel, address), min_severity, catalog.actor)).fetchone()
+    assert row is not None  # INSERT ... RETURNING
     return _masked(row)
 
 
-def _mine(catalog: Catalog) -> tuple[str, list]:
+def _mine(catalog: Catalog) -> tuple[LiteralString, list]:
     """Which subscriptions the caller may see and remove: their own, or every one for an admin or a direct connection."""
     if catalog.user is None and getattr(catalog, "anonymous", False):
         return "FALSE", []  # someone who did not sign in sees no one's
@@ -112,7 +115,8 @@ def unsubscribe(catalog: Catalog, subscription: int) -> dict:
     catalog.allow("editor")
     where, params = _mine(catalog)
     row = catalog.db.execute(f"DELETE FROM alert_subscriptions WHERE id = %s AND {where} RETURNING *", [int(subscription), *params]).fetchone()
-    require(row, "not_found", f"No subscription {subscription} of yours")
+    if row is None:
+        raise CatalogError("not_found", f"No subscription {subscription} of yours")
     return {"removed": _masked(row)}
 
 
@@ -165,7 +169,8 @@ def _reachable(url: str) -> None:
     import ipaddress
     import socket
     parts = urllib.parse.urlsplit(url)
-    require(parts.scheme in ("https", "http") and parts.hostname, "delivery", "The webhook's address is not a web address")
+    if not (parts.scheme in ("https", "http") and parts.hostname):
+        raise CatalogError("delivery", "The webhook's address is not a web address")
     allowed = {h.strip().lower() for h in os.environ.get("ODCL_ALERT_ALLOW_HOSTS", "").split(",") if h.strip()}
     if parts.hostname.lower() in allowed:
         return
@@ -174,7 +179,7 @@ def _reachable(url: str) -> None:
         found = {info[4][0] for info in socket.getaddrinfo(parts.hostname, parts.port or 443, proto=socket.IPPROTO_TCP)}
     except OSError:
         raise CatalogError("delivery", f"Could not find {parts.hostname}") from None
-    inside = [a for a in found if not ipaddress.ip_address(a.split("%")[0]).is_global]
+    inside = [a for a in found if not ipaddress.ip_address(str(a).split("%")[0]).is_global]
     require(not inside, "delivery", f"{parts.hostname} is an internal address; an admin can allow it with ODCL_ALERT_ALLOW_HOSTS")
 
 
@@ -194,7 +199,8 @@ def _email(address: str, subject: str, text: str) -> None:
     import smtplib
     from email.message import EmailMessage
     host = os.environ.get("ODCL_SMTP_HOST")
-    require(host and os.environ.get("ODCL_SMTP_FROM"), "delivery", "Email alerts need $ODCL_SMTP_HOST and $ODCL_SMTP_FROM")
+    if not (host and os.environ.get("ODCL_SMTP_FROM")):
+        raise CatalogError("delivery", "Email alerts need $ODCL_SMTP_HOST and $ODCL_SMTP_FROM")
     message = EmailMessage()
     message["From"], message["To"], message["Subject"] = os.environ["ODCL_SMTP_FROM"], address, subject
     message.set_content(text)

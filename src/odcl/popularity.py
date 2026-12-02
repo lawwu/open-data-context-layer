@@ -29,14 +29,15 @@ READS = """
 
 def _since(since) -> datetime:
     since = now() - since if isinstance(since, timedelta) else since
-    require(isinstance(since, datetime) and since.tzinfo is not None, "since", "since is a span of time or a moment with a time zone")
+    if not isinstance(since, datetime) or since.tzinfo is None:
+        raise CatalogError("since", "since is a span of time or a moment with a time zone")
     return since
 
 
 def reads(catalog: Catalog, tables: list[str], since=WINDOW) -> dict[str, dict]:
     """For each table key: how many jobs read it since `since`, through how many query shapes, and when last."""
     paths = {t.removeprefix("table:").lower(): t for t in tables}
-    out = {t: {"reads": 0, "shapes": 0, "last_read": None} for t in tables}
+    out: dict[str, dict] = {t: {"reads": 0, "shapes": 0, "last_read": None} for t in tables}
     if not paths:
         return out
     for r in catalog.db.execute(f"""

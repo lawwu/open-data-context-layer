@@ -105,10 +105,10 @@ def _store_job(db, record: dict, shape: str | None, capture: bool) -> bool:
     pattern = None
     if capture and shape is None:
         gaps.append("template_unavailable")
-    elif capture:
-        pattern = db.execute("INSERT INTO query_patterns (scope, template_digest, template) VALUES (%s, %s, %s) "
+    elif capture and shape is not None:
+        pattern = next(db.execute("INSERT INTO query_patterns (scope, template_digest, template) VALUES (%s, %s, %s) "
                              "ON CONFLICT (scope, template_digest) DO UPDATE SET template = excluded.template RETURNING id",
-                             (record["project"], hashlib.sha256(shape.encode()).hexdigest(), shape)).fetchone()["id"]
+                             (record["project"], hashlib.sha256(shape.encode()).hexdigest(), shape)))["id"]
     done = runs.finished_sql("bigquery")
     kept = db.execute(f"""
         INSERT INTO query_jobs (execution_project, location, job_id, parent_job_id, created_at, started_at, ended_at, state, statement_type,
@@ -161,10 +161,10 @@ def sync_jobs(catalog: Catalog, project: str, *, client, since: datetime | None 
     cursor = None if explicit else db.execute("SELECT completed_until FROM sync_cursors WHERE source = %s AND execution_project = %s AND location = %s",
                         (SOURCE, project, EVERYWHERE)).fetchone()
     if cursor:
-        unfinished = db.execute(f"SELECT min(created_at) AS oldest FROM query_jobs WHERE execution_project = %s AND state NOT IN {runs.finished_sql('bigquery')}",
-                                (project,)).fetchone()["oldest"]
+        unfinished = next(db.execute(f"SELECT min(created_at) AS oldest FROM query_jobs WHERE execution_project = %s AND state NOT IN {runs.finished_sql('bigquery')}",
+                                (project,)))["oldest"]
         since = min(cursor["completed_until"] - overlap, unfinished or until)
-    elif not explicit:
+    elif since is None:
         since = until - backfill
     since = max(since, until - HISTORY).astimezone(timezone.utc)
     require(since < until, "until", "since is not before until" if explicit else "until is before the window already read")

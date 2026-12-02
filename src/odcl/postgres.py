@@ -31,7 +31,7 @@ def read(dsn: str, schemas: list[str] | None = None) -> dict:
         raise CatalogError("postgres", str(e)) from None
     with db:
         db.execute("SET search_path = ''")  # so pg_get_viewdef names every relation with its schema
-        database = db.execute("SELECT current_database() AS name").fetchone()["name"]
+        database = next(db.execute("SELECT current_database() AS name"))["name"]
         where = "n.nspname = ANY(%(schemas)s)" if schemas else "n.nspname <> ALL(%(skip)s) AND n.nspname NOT LIKE 'pg_temp%%' AND n.nspname NOT LIKE 'pg_toast%%'"
         params = {"schemas": schemas, "skip": list(SKIP)}
         relations = db.execute(f"""
@@ -90,14 +90,14 @@ def entries(catalog: Catalog, found: dict, database: str | None = None) -> tuple
             relations[path(r["schema"], r["name"])] = r
         else:
             skipped.append(f"{r['schema']}.{r['name']}: not a name the catalog keys")
-    tables = {t: ("table", {"path": t, "system": "postgres", "type": KINDS[r["kind"]], "description": (r["comment"] or "")[:4000] or None,
+    tables: dict[str, tuple[str, dict]] = {t: ("table", {"path": t, "system": "postgres", "type": KINDS[r["kind"]], "description": (r["comment"] or "")[:4000] or None,
                             "source": {"postgres": {"database": database, "schema": r["schema"], "relation": r["name"], "kind": KINDS[r["kind"]]}}})
               for t, r in relations.items()}
     columns: dict[str, dict[str, dict]] = {t: {} for t in relations}
     for c in found["columns"]:
         r = by_oid.get(c["oid"])
         table = path(r["schema"], r["name"]) if r else None
-        if table not in relations or relations[table]["oid"] != c["oid"]:  # a relation skipped above: its columns are too
+        if table is None or table not in relations or relations[table]["oid"] != c["oid"]:  # a relation skipped above: its columns are too
             continue
         if not COLUMN.match(c["name"].lower()):
             skipped.append(f"{table}.{c['name']}: not a name the catalog keys")
@@ -111,8 +111,9 @@ def entries(catalog: Catalog, found: dict, database: str | None = None) -> tuple
     sql = {}
     for t, r in relations.items():
         if r["sql"]:
-            sql[t] = _qualified(r["sql"], database)
-            if sql[t] is None:
+            if qualified := _qualified(r["sql"], database):
+                sql[t] = qualified
+            else:
                 skipped.append(f"{t}: its SQL could not be read, so its lineage is not traced")
     # every relation but a traced view, which is registered once below with what it is built from
     out = [entry for t, entry in tables.items() if not sql.get(t)] + [("column", p) for t, r in relations.items() if not r["sql"] for p in columns[t].values()]
