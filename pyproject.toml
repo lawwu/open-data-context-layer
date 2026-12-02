@@ -28,6 +28,7 @@ dev = [
     "pyarrow>=18",
     "pytest>=8",
     "ruff>=0.6",
+    "ty>=1.0.0",
 ]
 # The docs site (zensical.toml): `uv run --only-group site python scripts/docs.py serve`.
 site = ["zensical>=0.1.3 ; python_version >= '3.11'"]  # Zensical needs 3.11
@@ -51,3 +52,11 @@ testpaths = ["tests"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "B"]
 ignore = ["E731"]
+
+[tool.ty]
+# Diagnostics that existed when ty was adopted; only new ones fail CI.
+# Shrink it with `uv run ty check --update-baseline` after fixing old ones.
+baseline = "ty-baseline.json"
+
+[tool.ty.environment]
+python-platform = "linux"
