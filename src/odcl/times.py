@@ -4,13 +4,14 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from .store import CatalogError, require
+from .store import CatalogError
 
 
 def span(value: str) -> timedelta:
     """7d or 12h as a length of time."""
     found = re.fullmatch(r"(\d{1,4})([dh])", value or "")
-    require(found, "since", f"{value!r} is not a span of time: write days or hours, like 7d or 12h")
+    if not found:
+        raise CatalogError("since", f"{value!r} is not a span of time: write days or hours, like 7d or 12h")
     return timedelta(**{"days" if found.group(2) == "d" else "hours": int(found.group(1))})
 
 

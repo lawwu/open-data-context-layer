@@ -35,7 +35,8 @@ JOB = re.compile(r"^(?P<project>.+):(?P<location>[A-Za-z0-9-]+)\.(?P<job>[A-Za-z
 def job_ref(text: str) -> tuple[str, str, str]:
     """(project, location, job id) from PROJECT:LOCATION.JOB_ID, as `bq show -j` names a job."""
     found = JOB.match((text or "").strip())
-    require(found, "export_job", f"Name an export job as PROJECT:LOCATION.JOB_ID, not {text!r}")
+    if not found:
+        raise CatalogError("export_job", f"Name an export job as PROJECT:LOCATION.JOB_ID, not {text!r}")
     return found["project"], found["location"], found["job"]
 
 
@@ -51,10 +52,12 @@ def statement(sql: str) -> tuple[str, str]:
         tree = sqlglot.parse_one(sql or "", dialect=DIALECT)
     except Exception:  # noqa: BLE001 - SQL that cannot be read binds nothing
         tree = None
-    require(isinstance(tree, exp.Export) and isinstance(tree.this, exp.Query), "export_job", "The job's SQL is not one EXPORT DATA … AS SELECT statement")
+    if not (isinstance(tree, exp.Export) and isinstance(tree.this, exp.Query)):
+        raise CatalogError("export_job", "The job's SQL is not one EXPORT DATA … AS SELECT statement")
     uri = next((p.args["value"].name for p in (tree.args.get("options") or exp.Properties()).expressions
                 if isinstance(p, exp.Property) and p.name.lower() == "uri" and isinstance(p.args.get("value"), exp.Literal)), None)
-    require(uri, "export_job", "The EXPORT DATA statement names no uri option")
+    if not uri:
+        raise CatalogError("export_job", "The EXPORT DATA statement names no uri option")
     return tree.this.sql(dialect=DIALECT), uri
 
 
@@ -75,7 +78,8 @@ def find(client, pipeline_run: str, task: dict, source_uri: str) -> str:
     more than one, naming them."""
     project = pipeline_run.split("/")[1]
     start, end = _time(task.get("startTime")), _time(task.get("endTime"))
-    require(start and end, "export_job", "The task reports no start and end time to search its export jobs by")
+    if not (start and end):
+        raise CatalogError("export_job", "The task reports no start and end time to search its export jobs by")
     matches = []
     for job in client.jobs(project, int(start.timestamp() * 1000), int(end.timestamp() * 1000)):
         query = ((job.get("configuration") or {}).get("query") or {}).get("query") or ""
@@ -145,7 +149,7 @@ def evaluate(catalog: Catalog, client, refs: list[str], source_uri: str, objects
     the result is passed to `store`."""
     require(sql in ("templates", "none"), "sql", "sql is templates (keep the job's SQL as its shape) or none")
     jobs, traced, filters = [], {}, {}
-    first_created = min((_time(o["created"]) for o in objects if o.get("created")), default=None)
+    first_created = min((when for o in objects if (when := _time(o.get("created"))) is not None), default=None)
     for ref in dict.fromkeys(refs):
         project, location, job_id = job_ref(ref)
         job = client.job(project, location, job_id)
@@ -159,8 +163,9 @@ def evaluate(catalog: Catalog, client, refs: list[str], source_uri: str, objects
         select, uri = statement(query)
         require(_under(uri, source_uri), "export_job_elsewhere", f"{ref} wrote to {uri}, which is not under {source_uri}")
         created = _ms(stats.get("creationTime"))
-        require(created and (first_created is None or created < first_created), "export_after_files",
-                f"{ref} was created at {created.isoformat() if created else '?'}, after the files ({first_created.isoformat()}); it cannot have written them")
+        if not (created and (first_created is None or created < first_created)):
+            raise CatalogError("export_after_files", f"{ref} was created at {created.isoformat() if created else '?'}, after the files "
+                               f"({first_created.isoformat() if first_created else '?'}); it cannot have written them")
         export = (stats.get("query") or {}).get("exportDataStatistics") or {}
         sources = lineage.tables(select, DIALECT)
         absent = sorted({f"table:{t}" for t in sources} - catalog.history.known(f"table:{t}" for t in sources))

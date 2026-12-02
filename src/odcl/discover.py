@@ -31,7 +31,7 @@ def runs(catalog: Catalog, client, project: str, since: datetime) -> list[dict]:
                                    JOIN executions t ON t.id = b.producing_execution ORDER BY b.version"""):
         recorded.setdefault(r["run"], []).append(f"{r['project_key'].removeprefix('project:')} {r['version']}")
     return [{"pipeline_run": j["name"], "display_name": j.get("displayName"), "state": j.get("state"), "outcome": run_outcome("vertex", j.get("state")),
-             "created": stamp(_time(j["createTime"])) if j.get("createTime") else None, "ended": stamp(_time(j["endTime"])) if j.get("endTime") else None,
+             "created": stamp(created) if (created := _time(j.get("createTime"))) else None, "ended": stamp(ended) if (ended := _time(j.get("endTime"))) else None,
              "model_versions": recorded.get(j["name"], [])} for j in client.pipeline_jobs(project, since)]
 
 
@@ -120,7 +120,7 @@ def propose(catalog: Catalog, client, pipeline_run: str, *, trainer: str | None 
     if not manifest["version"]:
         manifest["version"], sources["version"] = pipeline_run.rsplit("/", 1)[1], "the pipeline job's id: check it is the version you mean"
         review.append("The version is the pipeline job's id; give --version if the model is versioned otherwise")
-    if not manifest["training_commit"]:
+    if not manifest.get("training_commit"):
         review.append("No training commit was found: fill in training_commit, or leave it null")
 
     # the data the trainer read: the loader's output, as `odcl record dataset-files` names it

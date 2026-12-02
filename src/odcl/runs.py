@@ -12,12 +12,14 @@ never moves it back to running; `hold_finished` is that rule as SQL for an upser
 """
 from __future__ import annotations
 
+from typing import LiteralString
+
 RUNNING, SUCCEEDED, FAILED, CANCELLED, SKIPPED, UNKNOWN = "running", "succeeded", "failed", "cancelled", "skipped", "unknown"
 OUTCOMES = (RUNNING, SUCCEEDED, FAILED, CANCELLED, SKIPPED, UNKNOWN)
 FINISHED = (SUCCEEDED, FAILED, CANCELLED, SKIPPED)
 
 # each system's state names and the outcome each means
-STATES: dict[str, dict[str, str]] = {
+STATES: dict[str, dict[LiteralString, str]] = {
     # workflow invocations and their actions
     "dataform": {"PENDING": RUNNING, "RUNNING": RUNNING, "CANCELING": RUNNING, "SUCCEEDED": SUCCEEDED, "FAILED": FAILED,
                  "CANCELLED": CANCELLED, "SKIPPED": SKIPPED, "DISABLED": SKIPPED},
@@ -48,11 +50,11 @@ def succeeded(system: str, state: str | None, error: object = None) -> bool:
     return outcome(system, state, error) == SUCCEEDED
 
 
-def finished_states(system: str) -> tuple[str, ...]:
+def finished_states(system: str) -> tuple[LiteralString, ...]:
     return tuple(sorted(s for s, o in STATES[system].items() if o in FINISHED))
 
 
-def finished_sql(system: str) -> str:
+def finished_sql(system: str) -> LiteralString:
     """The finished states as a SQL list, such as ('DONE'), for `state IN` / `state NOT IN`."""
     return "(" + ", ".join(f"'{s}'" for s in finished_states(system)) + ")"  # constants from STATES, never input
 

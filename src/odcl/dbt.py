@@ -40,7 +40,7 @@ def privacy_of(meta) -> dict:
     if not isinstance(meta, dict):
         return {}
     found = {**meta, **(meta.get("privacy") if isinstance(meta.get("privacy"), dict) else {})}
-    out = {k: str(found[k])[:200] for k in ("data_category", "retention", "scrubbing") if found.get(k) not in (None, "")}
+    out: dict[str, str | bool] = {k: str(found[k])[:200] for k in ("data_category", "retention", "scrubbing") if found.get(k) not in (None, "")}
     if isinstance(found.get("pii"), bool) or str(found.get("pii")).lower() in ("yes", "no", "true", "false"):
         out["pii"] = found["pii"] if isinstance(found["pii"], bool) else str(found["pii"]).lower() in ("yes", "true")
     return out

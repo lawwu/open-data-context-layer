@@ -21,13 +21,13 @@ bash examples/live_trace/setup.sh
 **2. Build and hand off.** `run.py dataform` writes 20 synthetic rows, runs the Dataform project in [`dataform/`](dataform/) and snapshots the table it built. It prints the `odcl` commands that import and explain the result.
 
 ```sh
-uv run --all-extras python examples/live_trace/run.py dataform
+uv run examples/live_trace/run.py dataform
 ```
 
 **3. Train.** `run.py vertex` runs a one-step pipeline that reads the snapshot, fits a trivial model, uploads it and writes the training manifest. It prints the commands that import and explain the model version.
 
 ```sh
-uv run --all-extras --with "kfp>=2.7,<3" python examples/live_trace/run.py vertex PROJECT.odcl_demo_frozen.shift_inputs_BUILD@TIME v1
+uv run examples/live_trace/run.py vertex PROJECT.odcl_demo_frozen.shift_inputs_BUILD@TIME v1
 ```
 
 **What a first run can trip on.**
@@ -39,7 +39,7 @@ uv run --all-extras --with "kfp>=2.7,<3" python examples/live_trace/run.py verte
 **3b. Train on files instead.** `run.py files` runs a two-task pipeline. `load-data` exports the same snapshot as two Parquet parts and a `_SUCCESS` marker to its `output_train_dataset` artifact. `train-on-files` trains on those files and writes a manifest whose `dataset_version` names them as a file set. The command prints the commands that record the files, import the model and explain it:
 
 ```sh
-uv run --all-extras --with "kfp>=2.7,<3" python examples/live_trace/run.py files PROJECT.odcl_demo_frozen.shift_inputs_BUILD@TIME v2
+uv run examples/live_trace/run.py files PROJECT.odcl_demo_frozen.shift_inputs_BUILD@TIME v2
 ```
 
 To check that odcl refuses changed files, record some files by URI with `odcl record dataset-files --uri gs://…`, then import a manifest that names them. Overwrite or delete one object and import again: each change is named and nothing is written.

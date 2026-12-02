@@ -3,6 +3,7 @@ import os
 import uuid
 
 import psycopg
+from psycopg import conninfo, sql
 import pytest
 
 pytest.importorskip("sqlglot")
@@ -17,7 +18,7 @@ def shop(database):
     base = os.environ["ODCL_TEST_DATABASE_URL"]
     shop, ref = f"shop_{uuid.uuid4().hex[:8]}", f"ref_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(base, autocommit=True) as db:
-        db.execute(f"""
+        db.execute(sql.SQL("""
             CREATE SCHEMA {ref}; CREATE TABLE {ref}.stores (id int PRIMARY KEY);
             CREATE SCHEMA {shop};
             CREATE TABLE {shop}.customers (id int PRIMARY KEY, email text NOT NULL);
@@ -30,12 +31,12 @@ def shop(database):
               FROM o JOIN {shop}.customers c ON c.id = o.customer_id GROUP BY c.email;
             CREATE VIEW {shop}.big_spenders AS SELECT email FROM {shop}.order_totals WHERE total > 100;
             CREATE MATERIALIZED VIEW {shop}.daily AS SELECT "CreatedAt"::date AS day, sum(amount) AS amount FROM {shop}.orders GROUP BY 1;
-        """)
+        """).format(ref=sql.Identifier(ref), shop=sql.Identifier(shop)))
     try:
         yield base, shop, ref
     finally:
         with psycopg.connect(base, autocommit=True) as db:
-            db.execute(f"DROP SCHEMA {shop} CASCADE; DROP SCHEMA {ref} CASCADE")
+            db.execute(sql.SQL("DROP SCHEMA {shop} CASCADE; DROP SCHEMA {ref} CASCADE").format(ref=sql.Identifier(ref), shop=sql.Identifier(shop)))
 
 
 def test_tables_views_lineage_and_foreign_keys_are_read_from_the_system_catalog(database, shop):
@@ -78,7 +79,7 @@ def test_the_command_line_reads_a_database(database, shop, capsys):
     url, schema, _ = shop
     assert main(["--database-url", database, "import", "--postgres", url, "--schema", schema]) == 0
     out = capsys.readouterr().out
-    dbname = psycopg.conninfo.conninfo_to_dict(url)["dbname"]
+    dbname = conninfo.conninfo_to_dict(url)["dbname"]
     assert f"5 relations from {dbname}" in out and "3 views traced, 2 foreign keys" in out and "not linked, its target is not registered: column:" in out
 
 
@@ -90,7 +91,7 @@ def awkward(database):
     base = os.environ["ODCL_TEST_DATABASE_URL"]
     s, other = f"awk_{uuid.uuid4().hex[:8]}", f"oth_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(base, autocommit=True) as db:
-        db.execute(f"""
+        db.execute(sql.SQL("""
             CREATE SCHEMA {other}; CREATE TABLE {other}.x (id int, v int);
             CREATE SCHEMA {s};
             CREATE TABLE {s}.parent (a int PRIMARY KEY);
@@ -99,12 +100,12 @@ def awkward(database):
             CREATE TABLE {s}.odd (id int, "my col" int REFERENCES {s}.parent (a));
             CREATE TABLE {s}."Twin" (id int); CREATE TABLE {s}.twin (id int, extra int);
             CREATE VIEW {s}.cross_v AS SELECT x.v FROM {other}.x JOIN {s}.parent p ON p.a = x.id;
-        """)
+        """).format(other=sql.Identifier(other), s=sql.Identifier(s)))
     try:
         yield base, s, other
     finally:
         with psycopg.connect(base, autocommit=True) as db:
-            db.execute(f"DROP SCHEMA {s} CASCADE; DROP SCHEMA {other} CASCADE")
+            db.execute(sql.SQL("DROP SCHEMA {s} CASCADE; DROP SCHEMA {other} CASCADE").format(other=sql.Identifier(other), s=sql.Identifier(s)))
 
 
 def test_partitions_odd_names_and_case_twins_are_skipped_and_said(database, awkward):

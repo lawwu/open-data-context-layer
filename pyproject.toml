@@ -53,10 +53,8 @@ testpaths = ["tests"]
 select = ["E", "F", "W", "B"]
 ignore = ["E731"]
 
-[tool.ty]
-# Diagnostics that existed when ty was adopted; only new ones fail CI.
-# Shrink it with `uv run ty check --update-baseline` after fixing old ones.
-baseline = "ty-baseline.json"
-
 [tool.ty.environment]
 python-platform = "linux"
+
+[tool.ty.project-manager]
+script = "uv"

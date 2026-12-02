@@ -15,7 +15,7 @@ from __future__ import annotations
 from psycopg.types.json import Jsonb
 
 from . import parquet, runs
-from .store import Catalog, require
+from .store import Catalog, CatalogError, require
 
 TAIL = 64 * 1024  # most footers fit; a larger one is read again at its own size
 
@@ -27,8 +27,8 @@ def _uri(found: dict) -> str:
 def objects(client, root: str) -> list[dict]:
     """The objects a URI names: the object itself, or every object under it as a folder. A sibling that only shares
     the name's prefix (`out_old/` beside `out`) is not under it, and neither is an empty marker such as `_SUCCESS`."""
-    from .vertex import GCS
-    bucket, path = GCS.match(root).groups()
+    from .vertex import split_gcs
+    bucket, path = split_gcs(root)
     found = []
     for o in client.list(root):
         marker = int(o.get("size") or 0) == 0 and o["name"].rsplit("/", 1)[-1][:1] in ("_", ".")
@@ -89,7 +89,8 @@ def record(catalog: Catalog, *, client, pipeline_run: str | None = None, task: s
     require(bool(pipeline_run) != bool(uris), "files", "Name the files one way: --pipeline-run with --task and --output, or gs:// URIs")
     detail = job = None
     if pipeline_run:
-        require(task and output, "files", "A pipeline run's files are named by its --task and that task's --output")
+        if not (task and output):
+            raise CatalogError("files", "A pipeline run's files are named by its --task and that task's --output")
         job = client.get(pipeline_run)
         detail = task_detail(job, pipeline_run, task)
         require(runs.succeeded("vertex", detail.get("state")), "task_not_succeeded", f"Task {task} is {detail.get('state')}, so it wrote no output to read")
@@ -99,6 +100,7 @@ def record(catalog: Catalog, *, client, pipeline_run: str | None = None, task: s
                 f"Task {task} has no output {output}; its outputs are {', '.join(sorted(outputs)) or 'none'}")
         roots = [artifacts[0]["uri"].rstrip("/")]
     else:
+        assert uris is not None  # validated above
         roots = [u.strip().rstrip("/") for u in uris]
         require(all(GCS.match(u) for u in roots), "files", "Name files as gs://bucket/path")
     found = sorted({o["uri"]: o for root in roots for o in objects(client, root)}.values(), key=lambda o: o["uri"])
@@ -106,7 +108,8 @@ def record(catalog: Catalog, *, client, pipeline_run: str | None = None, task: s
     reference = f"{roots[0]}@{pipeline_run.rsplit('/', 1)[1]}" if pipeline_run else f"{roots[0]}@{max(int(o['generation']) for o in found)}"
     fields, said = schema(client, found)
     if find_export_job:
-        require(pipeline_run, "export_job", "--find-export-job searches the task's run for its export job, so it needs --pipeline-run")
+        if not pipeline_run or detail is None:
+            raise CatalogError("export_job", "--find-export-job searches the task's run for its export job, so it needs --pipeline-run")
         export_jobs = [exports.find(client, pipeline_run, detail, roots[0])]
     binding = exports.evaluate(catalog, client, export_jobs, roots[0], found, [name for name, _ in fields], sql) if export_jobs else None
     table = revision = None
@@ -136,15 +139,18 @@ def record(catalog: Catalog, *, client, pipeline_run: str | None = None, task: s
                 change = "changed"
             return {"reference": reference, "change": change, "objects": len(found), "fields": len(fields), "schema": said,
                     **({"exported_by": binding["jobs_named"]} if binding else {})}
-        producer = record_task(db, job, detail, pipeline_run, task) if pipeline_run else None
-        version = db.execute("""
+        producer = None
+        if pipeline_run:
+            assert job is not None and detail is not None and task is not None
+            producer = record_task(db, job, detail, pipeline_run, task)
+        version = next(db.execute("""
             INSERT INTO dataset_versions (reference, kind, source_uri, table_key, table_revision, producer_execution, verification, recorded_by)
             VALUES (%s, 'gcs_files', %s, %s, %s, %s, %s, %s) RETURNING id""",
             (reference, roots[0], table, revision, producer,
              Jsonb({"objects": len(found), "schema": said, "producer_unknown": producer is None, "exported_from": table,
                     "table_may_have_changed": table is not None, "roots": roots, **({"created_by": created_by} if created_by else {}),
                     **({"output": output, "artifact": artifacts[0].get("name")} if pipeline_run else {})}),
-             catalog.actor)).fetchone()["id"]
+             catalog.actor)))["id"]
         with db.cursor() as cursor:
             cursor.executemany("INSERT INTO dataset_version_objects (dataset_version_id, uri, generation, size, crc32c, md5, time_created, num_rows) "
                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",

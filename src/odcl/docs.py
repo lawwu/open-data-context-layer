@@ -183,7 +183,7 @@ def read_page(catalog: Catalog, file: Path, named_by: Path, repo_url: str | None
             unresolved.append(f"section {section} of {item.get('key') or item.get('pattern')}")
         describes += [{"key": t, "section": str(section) if section else None, "says": str(says).strip() if says else None} for t in targets]
     return {"repository": repository, "path": relative, "title": str((meta or {}).get("title") or (marks[0]["text"] if marks else file.stem)),
-            "owner": str(meta["owner"]) if (meta or {}).get("owner") else None, "doc_kind": str(block["kind"]) if block.get("kind") else None,
+            "owner": str(meta["owner"]) if meta and meta.get("owner") else None, "doc_kind": str(block["kind"]) if block.get("kind") else None,
             "description": first_paragraph(body), "text": body, "headings": marks,
             "url": f"{url_base}/blob/{commit}/{relative}" if url_base and commit else url_base or None, "commit": commit,
             "digest": hashlib.sha256(content.encode()).hexdigest(), "describes": describes, "patterns": patterns, "unresolved": unresolved}

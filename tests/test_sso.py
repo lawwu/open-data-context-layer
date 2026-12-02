@@ -33,7 +33,7 @@ class Provider:
         provider = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
+            def log_message(self, format, *args):
                 pass
 
             def _json(self, status, value):
@@ -216,4 +216,5 @@ def test_settings_are_all_or_nothing():
     with pytest.raises(CatalogError, match="ROLE_VALUES"):
         sso.settings({"ODCL_OIDC_ISSUER": "https://id.example", "ODCL_OIDC_CLIENT_ID": "x", "ODCL_OIDC_CLIENT_SECRET": "y", "ODCL_OIDC_ROLE_VALUES": "Odcl.X=owner"})
     s = sso.settings({"ODCL_OIDC_ISSUER": "https://id.example/", "ODCL_OIDC_CLIENT_ID": "x", "ODCL_OIDC_CLIENT_SECRET": "y"})
+    assert s is not None
     assert (s.issuer, s.scopes, s.session_hours, s.token_idle_days, s.default_role) == ("https://id.example", "openid profile email", 12, 30, "reader")

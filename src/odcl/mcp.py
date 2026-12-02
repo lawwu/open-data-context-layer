@@ -82,6 +82,8 @@ class Remote:
 
     def call(self, op: Operation, given: dict):
         """Run an operation through the server: its route, with the params in the path, the query or the body."""
+        if op.http is None:
+            raise CatalogError("operation", f"{op.name} has no HTTP route")
         method, path = op.http.split(" ", 1)
         values = {p.field: given.get(p.name) for p in op.params if p.http is not None and given.get(p.name) is not None}
         for name in re.findall(r"\{(\w+)\}", path):

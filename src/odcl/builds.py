@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from psycopg.types.json import Jsonb
 
 from . import runs
-from .store import Catalog, require, stamp
+from .store import Catalog, CatalogError, require, stamp
 
 
 def reference_key(reference: str) -> str:
@@ -32,7 +32,8 @@ def _zulu(at: datetime) -> str:
 def _action(catalog: Catalog, invocation: str, target: str) -> dict:
     action = catalog.db.execute("SELECT * FROM executions WHERE system = 'dataform' AND kind = 'action' AND native_key = %s",
                                 (f"{invocation}/actions/{target}",)).fetchone()
-    require(action, "not_found", f"{invocation} has no action for {target}. Import it first: odcl import --dataform {invocation}")
+    if not action:
+        raise CatalogError("not_found", f"{invocation} has no action for {target}. Import it first: odcl import --dataform {invocation}")
     return action
 
 
@@ -86,12 +87,12 @@ def record_handoff(catalog: Catalog, invocation: str, target: str, snapshot: dic
         if existing:
             require(existing["producer_execution"] == action["id"], "conflict", f"{reference} is already recorded as the output of another run")
             return {"reference": reference, "change": "unchanged"}
-        version = db.execute("""
+        version = next(db.execute("""
             INSERT INTO dataset_versions (reference, snapshot_table, snapshot_time, table_key, table_revision, producer_execution, verification, recorded_by)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
             (reference, snapshot["table"].lower(), taken, f"table:{target}", action["definition_revision"], action["id"],
              Jsonb({"snapshot_of": target, "snapshot_after_build": True, "later_writes_seen": others is not None, "fields": snapshot.get("schema")}),
-             catalog.actor)).fetchone()["id"]
+             catalog.actor)))["id"]
         fields = {f.lower() for f in snapshot.get("schema") or []}
         columns = (action["evidence"].get("columns") or {}).items()
         with db.cursor() as cursor:
@@ -110,7 +111,8 @@ def _version(catalog: Catalog, reference: str) -> dict:
     else:
         row = catalog.db.execute("SELECT * FROM dataset_versions WHERE lower(snapshot_table) = lower(%s) ORDER BY snapshot_time DESC LIMIT 1",
                                  (reference.removeprefix("table:"),)).fetchone()
-    require(row, "not_found", f"No dataset version is recorded for {reference}. Record one with odcl handoff")
+    if not row:
+        raise CatalogError("not_found", f"No dataset version is recorded for {reference}. Record one with odcl handoff")
     return row
 
 
@@ -125,6 +127,8 @@ def explain_dataset(catalog: Catalog, reference: str) -> dict:
         from .filesets import explain
         return explain(catalog, version)
     action = db.execute("SELECT * FROM executions WHERE id = %s", (version["producer_execution"],)).fetchone()
+    if action is None:
+        raise CatalogError("not_found", f"No producing execution for {reference}")
     invocation = db.execute("SELECT * FROM executions WHERE id = %s", (action["parent_id"],)).fetchone() if action["parent_id"] else None
     evidence, missing = action["evidence"], []
     target = version["table_key"].removeprefix("table:")
@@ -145,7 +149,9 @@ def explain_dataset(catalog: Catalog, reference: str) -> dict:
 
     columns = []
     for row in db.execute("SELECT * FROM version_columns WHERE dataset_version_id = %s ORDER BY field_path", (version["id"],)).fetchall():
-        body = catalog.history.revision(row["column_revision"])["body"]
+        revision = catalog.history.revision(row["column_revision"])
+        assert revision is not None  # version_columns pins an existing revision
+        body = revision["body"]
         inputs = catalog.history.links(row["column_revision"], "derived_from")
         columns.append({"field": row["field_path"], "column": row["column_key"].removeprefix("column:"), "revision": row["column_revision"],
                         "expression": body.get("definition"), "lineage": row["lineage_status"],
