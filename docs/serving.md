@@ -59,7 +59,7 @@ docker exec odcl odcl users add alice --role admin
 docker run --rm -e ODCL_DATABASE_URL=… ghcr.io/lawwu/open-data-context-layer:0.4 find orders
 ```
 
-Importing from BigQuery or Vertex AI in a container needs Google credentials in it, such as a service account key mounted read-only with `GOOGLE_APPLICATION_CREDENTIALS` pointing at it. The image reports itself healthy once `GET /v1/me` answers, which needs the database. Tags: `0.4.0` for that release exactly, `0.4` for the newest 0.4.x, `latest` for the newest release, and `sha-…` for a commit. Each image carries its build provenance and an SBOM (`docker buildx imagetools inspect ghcr.io/lawwu/open-data-context-layer:0.4.0 --format '{{json .Provenance}}'`).
+Importing from BigQuery or Vertex AI in a container needs Google credentials in it, such as a service account key mounted read-only with `GOOGLE_APPLICATION_CREDENTIALS` pointing at it. The image reports itself healthy once `GET /v1/me` answers, which needs the database. Tags: `0.5.0` for that release exactly, `0.4` for the newest 0.4.x, `latest` for the newest release, and `sha-…` for a commit. Each image carries its build provenance and an SBOM (`docker buildx imagetools inspect ghcr.io/lawwu/open-data-context-layer:0.5.0 --format '{{json .Provenance}}'`).
 
 ## Users and sign-in
 
