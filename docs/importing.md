@@ -165,12 +165,70 @@ Importers fill them in: BigQuery's table constraints and Postgres foreign keys. 
 
 ## Copies of one definition
 
-One definition is often deployed many times: the same table in every tenant's project, say. A definition table can name its copies by glob patterns over their paths, and the catalog links each match with an `instance_of` link:
+One definition is often deployed many times: the same table in every tenant's project, say. A definition table names its copies by glob patterns over their paths, and the catalog links each match with an `instance_of` link. Write `{tenant}` where the tenant's key is in the path, and each copy knows its tenant:
 
 ```sh
-uv run odcl instances core.sales.daily_totals 't-*.sales.daily_totals'
+uv run odcl instances core.hr.pay_lines 't-{tenant}.hr.pay_lines'
 ```
 
+`{tenant}` matches one level of the path, or part of one, and a pattern names it at most once. A pattern without it (`'t-*.hr.pay_lines'`) still links the copies; they just belong to no tenant. odcl keeps only the tenant's key, lowercased: names and contacts belong in the system that owns tenants.
+
 - **Lineage goes through copies.** A copy is read as built from its definition, and each of its columns from the definition's column of the same name. So the lineage of a model's input runs from the tenant copy it read to the definition's SQL and on to what that reads, and the definition's columns show the projects that use any copy.
-- **Patterns** are kept on the definition and resolved whenever it is written. A table registered later that matches is linked when it is registered; an import links all the copies it registered at its end, in one new revision of the definition.
-- **Shown** on both: a definition lists its patterns and copies, and a copy names its definition. `Catalog.set_instances` is the Python interface; `odcl instances DEFINITION` with no patterns clears them.
+- **Patterns** are kept on the definition and resolved whenever it is written. A table registered later that matches is linked when it is registered; an import links all the copies it registered at its end, in one new revision of the definition. A table that matches two definitions is a copy of both in lineage and takes its facts from the first by key.
+- **A copy inherits what its definition says.** The definition's claims (traps, vocabulary, statistics, coverage), joins, glossary terms, privacy fields and data-quality results show on each copy and on its columns, marked `from_definition` ("from the definition" on the page). A copy can say its own beside them, and its own privacy field or term wins over the inherited one. Nothing is written to the copy: change the definition and every copy reads the change.
+- **A fact can be about one tenant.** A claim in a page (`tenant: acme`, see [Traps and other typed claims](describing-data.md#traps-and-other-typed-claims)) and a join (`--tenant acme`) made about the definition hold for that tenant only: its copy shows them and the others do not. What a page says about a copy itself is taken as said for that copy's tenant.
+- **Shown** on both: a definition lists its patterns and copies, and a copy names its definition and tenant. `Catalog.set_instances` is the Python interface; `odcl instances DEFINITION` with no patterns clears them.
+
+### Definition first
+
+Search, `odcl find` and `find_data`, and the tables list return a definition once, with `tenants` (how many tenants have it, "in 2,360 tenants"), instead of one result per copy. A copy still shows when a project or a model version used it, since that is something only the copy says, and it names its `definition` and `tenant`. `--copies` (`copies=true`) lists every copy as before.
+
+| Read | For one tenant |
+|---|---|
+| `odcl find pay --tenant acme`, `find_data(query, tenant="acme")` | the same definitions, each with `at_tenant`: whether acme has it, its table there, its rows and dates, and acme's traps as well as everyone's |
+| `odcl show core.hr.pay_lines --tenant acme`, `get_entry(key, tenant="acme")`, `GET /v1/entries/{key}?tenant=acme` | the definition's facts merged with acme's: traps, documents and joins for every tenant and for acme, each tenant fact marked with its `tenant` |
+| `odcl docs KEY --tenant acme`, `odcl joins list KEY --tenant acme` | the same, for documents and joins alone |
+
+Without a tenant, a definition's traps, documents and joins are what holds for every tenant. What holds for some is summed up under `tenants`, and listed in full by `odcl tenants`.
+
+### Roll-ups, then tenants
+
+```sh
+uv run odcl tenants core.hr.pay_lines              # roll-ups, then each tenant
+uv run odcl tenants core.hr.pay_lines --tenant acme
+```
+
+```text
+table:core.hr.pay_lines  in 2,360 tenants, 2 registered; 3,011,340 rows
+  trap      at 2 tenants: Codes below 100 are test codes  (about core.hr.pay_lines.pay_code)
+  stat      match rate 83%–99% at 3 tenants (median 93%)
+  join      match rate 65%–97.4% at 2 tenants (median 81.2%); does not work at 1  core.hr.pay_lines.pay_code = core.hr.pay_codes.code
+  coverage  in 2,360 tenants; data from 2023-01 to 2026-12
+  schema    2 tenants lack column pay_code_name (acme, initech)
+  schema    1 tenant has an extra column legacy_code (acme)
+acme  t-acme.hr.pay_lines  registered  1,200 rows  2023-01-02 to 2026-12-08  lacks pay_code_name  adds legacy_code
+    …
+```
+
+- **What is rolled up.** Facts that name a tenant, grouped: a trap, vocabulary or coverage claim by its words ("at 2 tenants: …"); a statistic by its `measure`, or by its sentence with the number taken out, as a range and a median; a join by its column pairs, as the range of match rates and how many tenants it fails at. Each roll-up names the first 20 tenants and counts them all.
+- **Schema differences are exceptions.** Where a copy's columns are known (from a coverage listing, or because the copy is registered with columns), they are compared with the definition's and only the differences are reported: which tenants lack a column, which have extra ones. `schema.compared` says how many tenants could be compared.
+- **Each tenant** follows, 100 at a time (`--limit`), with its table, whether it is registered, its rows and dates, its schema differences and the facts about it. A tenant that only a claim or a join names is listed too, but is not counted among the tenants that have the table.
+- **Elsewhere.** `Catalog.tenants`, `GET /v1/entries/{key}/tenants?tenant=&limit=` and the `tenants_for` MCP tool return the same; a definition's page has a "Tenants" section, and `#/entry/KEY?tenant=acme` reads it for one tenant.
+
+### Which tenants have it, without registering each copy
+
+Registering 2,000 tenants' copies of 800 tables to learn where a table exists does not scale, and is not needed. A coverage listing says which tenants have a definition's table, one row per copy, registered or not:
+
+```json
+{"table": "t-acme.hr.pay_lines", "rows": 1204551, "first": "2023-01-02", "last": "2026-12-08", "columns": ["tenant_id", "pay_code", "amount"]}
+```
+
+```sh
+uv run odcl import --coverage coverage.jsonl                      # a JSON list, or JSON Lines
+uv run odcl import --coverage pay_lines.jsonl --definition core.hr.pay_lines --replace
+```
+
+- **Where a row belongs.** `table` is the copy's path; its definition is the one whose pattern matches it, and its tenant what the pattern's `{tenant}` part gives. A row can name either itself (`definition`, `tenant`), and `--definition` names the definition for every row. A row whose definition or tenant cannot be told is reported as `unresolved` and the rest is kept.
+- **What a row holds.** `rows`, `first` and `last` (the dates the data spans), `columns` (names) and `observed_at` are all optional: a row with none of them still says the tenant has the table. A row replaces what was kept for that definition and tenant.
+- **`--replace`** makes the listing everything there is for the definitions it names: tenants it leaves out are removed. Without it, tenants are only added and updated.
+- **Where the listing comes from.** Any query that lists the copies will do, such as one over each project's `INFORMATION_SCHEMA.TABLES` and `COLUMNS`, or a deployment tool's inventory. odcl reads the file and never queries the tenants' data itself. `POST /v1/coverage` (`{"rows": […], "definition", "replace"}`) and `odcl.tenants.record_coverage` take the same rows, as an importer.

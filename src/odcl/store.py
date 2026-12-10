@@ -29,7 +29,6 @@ import os
 import re
 import uuid
 from collections import deque
-from fnmatch import fnmatchcase
 from datetime import datetime, timedelta, timezone
 from importlib import resources
 
@@ -354,19 +353,23 @@ class Catalog:
             return written
 
     def _instance_links(self, key: str, patterns: list[str]) -> list[dict]:
-        """`instance_of` links from a definition table to every other table whose path one of its patterns matches."""
-        found = [r for r in self.db.execute("SELECT key, head_revision FROM entries WHERE kind = 'table' ORDER BY key")
-                 if r["key"] != key and any(fnmatchcase(r["key"][6:], p) for p in patterns)]
-        return [{"relation": "instance_of", "to": r["key"], "revision": r["head_revision"]} for r in found]
+        """`instance_of` links from a definition table to every other table whose path one of its patterns matches,
+        each with the tenant the pattern's {tenant} part gives it, when it has one."""
+        from .tenants import match
+        found = [(r, match(r["key"][6:], patterns)) for r in self.db.execute("SELECT key, head_revision FROM entries WHERE kind = 'table' ORDER BY key")
+                 if r["key"] != key]
+        return [{"relation": "instance_of", "to": r["key"], "revision": r["head_revision"], **({"tenant": tenant} if tenant else {})}
+                for r, (matched, tenant) in found if matched]
 
     def _link_to_definitions(self, keys: list[str]) -> None:
         """Tables registered for the first time may be copies of definitions; write each such definition again, once,
         to link them."""
         if not keys:
             return
+        from .tenants import match
         for r in self.db.execute("""SELECT r.body FROM revisions r JOIN entries e ON e.key = r.entry_key AND e.head_revision = r.id
                                     WHERE r.body ? 'instances' ORDER BY r.entry_key""").fetchall():
-            if any(key != r["body"]["key"] and fnmatchcase(key[6:], p) for key in keys for p in r["body"]["instances"]):
+            if any(key != r["body"]["key"] and match(key[6:], r["body"]["instances"])[0] for key in keys):
                 self.put("table", {"path": r["body"]["path"]}, merge=True)
 
     @staticmethod
@@ -390,17 +393,20 @@ class Catalog:
 
     def _document(self, p: dict) -> dict:
         """A document entry: a Markdown page and the entries it describes. `describes` is a list of {key, section,
-        says, kind, severity}; every key must be registered (an importer reports the others as `unresolved`). A link
+        says, kind, severity, tenant}; every key must be registered (an importer reports the others as `unresolved`). A link
         pins the target's current revision, and like `derived_from` keeps that pin while the page itself is
         unchanged, so the catalog can say a target was redefined after the page described it.
 
         An item with a `kind` (one of CLAIMS) is a typed claim, kept on its own with its `severity`; a page can make
-        several about one entry. Items without one are read together, as one untyped claim. `joins` is a list of
+        several about one entry. A typed claim can name the `tenant` it holds for, when it does not hold for every one,
+        and a stat the number it gives (`value`, and a `measure` naming what was measured), so the stats of many
+        tenants roll up (see `odcl.tenants`). Items without a kind are read together, as one untyped claim. `joins` is a list of
         joins the page measured (see `odcl.joins`); they are current while this revision is the page's head."""
         repository, path = text(p.get("repository"), "repository", 300), text(p.get("path"), "path", 500)
         assert path is not None
         key = f"document:{repository}/{path}".lower()
         require(DOCUMENT.match(key.removeprefix("document:")), "path", "A document is named by its repository and path: letters, digits, _ - . / and @")
+        from .tenants import clean, measured
         links: dict[str, dict] = {}
         claims: dict[str, list[dict]] = {}
         for d in p.get("describes") or []:
@@ -413,11 +419,16 @@ class Catalog:
             require(severity is None or severity in SEVERITIES, "severity", f"severity is one of: {', '.join(SEVERITIES)}")
             require(claim or not severity, "severity", "Only a claim with a kind has a severity")
             require(said or not claim, "says", f"A {claim} says what it is, in one line")
+            tenant, (value, unit) = clean(d.get("tenant")), measured(d.get("value"))
+            measure = text(str(d["measure"]) if d.get("measure") else None, "measure", 100, optional=True)
+            require(claim or not tenant, "tenant", "Only a claim with a kind names a tenant")
+            require(claim == "stat" or (value is None and not measure), "value", "Only a stat has a value and a measure")
             link["section"] = link["section"] or section
             link["says"] = "; ".join(x for x in (link["says"], said) if x) or None
             made = claims.setdefault(target, [])
             if claim:
-                made.append({"kind": claim, "severity": severity, "section": section, "says": said})
+                made.append({"kind": claim, "severity": severity, "section": section, "says": said, **({"tenant": tenant} if tenant else {}),
+                             **({"value": value} if value is not None else {}), **({"unit": unit} if unit else {}), **({"measure": measure} if measure else {})})
             elif made and made[0]["kind"] is None:  # what a page says without a kind is one claim, as it was before kinds
                 made[0] = {**made[0], "section": made[0]["section"] or section, "says": "; ".join(x for x in (made[0]["says"], said) if x) or None}
             else:
@@ -539,10 +550,10 @@ class Catalog:
         self.db.execute("INSERT INTO revisions (id, entry_key, body, digest, actor, recorded_at) VALUES (%s, %s, %s, %s, %s, %s)",
                         (revision, body["key"], Jsonb(body), digest, actor, at))
         with self.db.cursor() as cursor:
-            cursor.executemany("INSERT INTO revision_links (source_revision, relation, target_key, target_revision, purpose, section, says, claims) "
-                               "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            cursor.executemany("INSERT INTO revision_links (source_revision, relation, target_key, target_revision, purpose, section, says, claims, "
+                               "tenant) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                                [(revision, link["relation"], link["to"], link["revision"], link.get("note"), link.get("section"), link.get("says"),
-                                 Jsonb(link["claims"]) if link.get("claims") else None) for link in body["links"]])
+                                 Jsonb(link["claims"]) if link.get("claims") else None, link.get("tenant")) for link in body["links"]])
 
     # ---- reads -----------------------------------------------------------------------------------------------
     def withdraw(self, importer: str, seen: set[str], scope, tables: bool = True) -> dict:
@@ -652,14 +663,15 @@ class Catalog:
         """Entries one link away: what `key` points at (up), or what points at it (down). Up can be asked of an
         older revision of `key`; it answers with what that revision pinned."""
         if direction == "up":
-            rows = self.db.execute("SELECT l.target_key AS other, l.target_revision, l.purpose, t.head_revision AS target_head FROM revision_links l "
+            rows = self.db.execute("SELECT l.target_key AS other, l.target_revision, l.purpose, l.tenant, t.head_revision AS target_head FROM revision_links l "
                                    "JOIN entries t ON t.key = l.target_key WHERE l.source_revision = %s AND l.relation = %s ORDER BY l.target_key",
                                    (revision or self._required_head(key)["id"], relation)).fetchall()
         else:
-            rows = self.db.execute("SELECT source_key AS other, target_revision, purpose, target_head FROM current_links "
+            rows = self.db.execute("SELECT source_key AS other, target_revision, purpose, tenant, target_head FROM current_links "
                                    "WHERE target_key = %s AND relation = %s ORDER BY source_key", (key, relation)).fetchall()
         out = [{**summary, "linked_revision": r["target_revision"], "changed_since": r["target_revision"] != r["target_head"],
-                **({"purpose": r["purpose"]} if relation == "uses" else {})} for r, summary in zip(rows, self._summaries([r["other"] for r in rows]), strict=True)]
+                **({"purpose": r["purpose"]} if relation == "uses" else {}), **({"tenant": r["tenant"]} if r["tenant"] else {})}
+               for r, summary in zip(rows, self._summaries([r["other"] for r in rows]), strict=True)]
         if relation == "uses" and direction == "up":  # how much what a project used has changed since: see odcl.impact
             from .impact import impact
             exposed = {i["key"]: i for i in impact(self, key, revision, kinds=("changed", "retired"))}
@@ -723,37 +735,70 @@ class Catalog:
                                               "changed_since": r["target_revision"] != r["target_head"]}
         return [found[k] for k in sorted(found, key=lambda k: (HOW.index(found[k]["how"]), k))]
 
-    def find(self, query: str = "", kind: str | None = None, layer: str | None = None, limit: int = 50, retired: bool = False) -> list[dict]:
+    def find(self, query: str = "", kind: str | None = None, layer: str | None = None, limit: int = 50, retired: bool = False,
+             tenant: str | None = None, copies: bool = False) -> list[dict]:
         """Entries whose name, description, definition, owner or tags hold every word, best match first. Retired
-        tables and columns only with `retired`."""
+        tables and columns only with `retired`.
+
+        A definition stands for its copies: a copy that matches is answered as its definition, once, which says how
+        many tenants have it (`tenants`). A copy is listed as itself only when a project used it, or with `copies`;
+        it then names its `definition` and `tenant`. With `tenant`, each definition also says what that tenant has of
+        it (`at_tenant`), and its traps are the ones for that tenant."""
+        from . import tenants as of_tenants
         require(kind is None or kind in KINDS, "kind", f"kind is one of: {', '.join(KINDS)}")
         require(isinstance(query, str) and len(query) <= 300, "query", "Search with at most 300 characters")
+        tenant = of_tenants.clean(tenant)
         words = TOKEN.findall(query.lower())
+        said = {"words": " & ".join(w + ":*" for w in words), "kind": kind}
+        hits: LiteralString = ("SELECT e.key, e.kind, e.head_revision, ts_rank(e.search, q) AS rank FROM entries e, to_tsquery('simple', %(words)s) q "
+                               "WHERE e.search @@ q AND (%(kind)s::text IS NULL OR e.kind = %(kind)s)" if words else
+                               "SELECT e.key, e.kind, e.head_revision, 0::real AS rank FROM entries e WHERE (%(kind)s::text IS NULL OR e.kind = %(kind)s)")
+        if copies:
+            rows = self.db.execute(hits + " ORDER BY rank DESC, key LIMIT 2000", said).fetchall()
+        else:  # a hit on a copy counts for its definition: the copy's table, or its column of the same name
+            rows = self.db.execute(of_tenants.HIDDEN + ", hits AS (" + hits + """), placed AS (
+                SELECT h.rank, CASE WHEN c.copy_key IS NULL OR c.copy_key IN (SELECT tbl FROM used) THEN h.key
+                                    WHEN h.kind = 'table' THEN c.definition ELSE coalesce(d.key, h.key) END AS shown
+                FROM (SELECT h.*, CASE h.kind WHEN 'table' THEN h.key WHEN 'column' THEN (r.body ->> 'table') COLLATE "C" END AS tbl, r.body ->> 'name' AS name
+                      FROM hits h LEFT JOIN revisions r ON h.kind = 'column' AND r.id = h.head_revision) h
+                LEFT JOIN copies c ON c.copy_key = h.tbl
+                LEFT JOIN entries d ON h.kind = 'column' AND d.key = ('column:' || substr(c.definition, 7) || '.' || h.name) COLLATE "C")
+                SELECT shown AS key, max(rank) AS rank FROM placed GROUP BY shown ORDER BY max(rank) DESC, shown LIMIT 2000""", said).fetchall()
         if words:
-            rows = self.db.execute("SELECT e.key, ts_rank(e.search, q) AS rank FROM entries e, to_tsquery('simple', %s) q "
-                                   "WHERE e.search @@ q AND (%s::text IS NULL OR e.kind = %s) "
-                                   "ORDER BY ts_rank(e.search, q) DESC, e.key LIMIT 2000", (" & ".join(w + ":*" for w in words), kind, kind)).fetchall()
             from .popularity import boost, reads  # a match on a much-read table (or a column of one) ranks a little higher
             tables = {r["key"]: (r["key"] if r["key"].startswith("table:") else
                                  "table:" + r["key"][7:].rsplit(".", 1)[0] if r["key"].startswith("column:") else None) for r in rows}
             used = reads(self, sorted({t for t in tables.values() if t}))
             rows = sorted(rows, key=lambda r: (-r["rank"] * boost((used.get(tables[r["key"]]) or {}).get("reads", 0)), r["key"]))
-        else:
-            rows = self.db.execute("SELECT key FROM entries WHERE (%s::text IS NULL OR kind = %s) ORDER BY key LIMIT 2000", (kind, kind)).fetchall()
         keys = [r["key"] for r in rows]
         if layer or not retired:
             keys = [s["key"] for s in self._summaries(keys) if (not layer or s.get("layer") == layer) and (retired or not s.get("retired"))]
         found = self._summaries(keys[:limit], users=True)
-        traps = self._traps([s["key"] for s in found if s["kind"] in ("table", "column")])
-        return [{"traps": traps[s["key"]], **s} if traps.get(s["key"]) else s for s in found]  # a result with traps says them first
+        traps = self._traps([s["key"] for s in found if s["kind"] in ("table", "column")], tenant)
+        found = [{"traps": traps[s["key"]], **s} if traps.get(s["key"]) else s for s in found]  # a result with traps says them first
+        return of_tenants.annotate(self, found, tenant)
 
-    def get(self, name: str) -> dict:
-        """One entry in full: what it says, what it is built from, what is built from it, who uses it, and its history."""
-        key = self.resolve(name)
+    def get(self, name: str, tenant: str | None = None) -> dict:
+        """One entry in full: what it says, what it is built from, what is built from it, who uses it, and its history.
+
+        A copy of a definition also says what its definition says of it: the claims, joins, glossary terms, privacy
+        fields and quality results, each marked `from_definition`. A definition says how its tenants stand in
+        `tenants`: how many have it, what differs between them rolled up, and where their columns differ. With
+        `tenant`, a definition is read for that tenant: its own facts for every tenant and for that one, merged with
+        those of the tenant's copy when it is registered, and `at_tenant` says what the tenant has of it."""
+        from . import tenants as of_tenants
+        key, tenant = self.resolve(name), of_tenants.clean(tenant)
         out = self._view(self._head(key))
         del out["links"]
         out["history"] = [{"revision": r["id"], "registered_by": r["actor"], "at": stamp(r["recorded_at"])} for r in self.db.execute(
             "SELECT id, actor, recorded_at FROM revisions WHERE entry_key = %s ORDER BY recorded_at DESC, seq DESC", (key,))]
+        place = of_tenants.places(self, [key]).get(key) or {"definition_table": None, "definition": None, "tenant": None, "is_definition": False}
+        if tenant and place["definition_table"]:  # a copy is of one tenant already
+            require(tenant == place["tenant"], "tenant", f"{key} is the copy of {place['definition_table']} for "
+                    + (f"tenant {place['tenant']}" if place["tenant"] else "no named tenant") + f": read {place['definition_table']} for tenant {tenant}")
+            tenant = None
+        require(not tenant or place["is_definition"], "tenant", f"{key} is not a definition with copies, so it reads the same for every tenant")
+        standing = of_tenants.for_definition(self, key, tenant, rows=bool(tenant)) if place["is_definition"] and not place["definition_table"] else None
         if out["kind"] == "document":
             out["describes"] = self._described(out["revision"])
             out["relied_on_by"] = [{"model": r["project_key"].removeprefix("project:"), "version": r["version"], "revision": r["document_revision"],
@@ -761,10 +806,10 @@ class Catalog:
                                    for r in self.db.execute("""SELECT b.project_key, b.version, d.* FROM build_documents d JOIN model_builds b ON b.id = d.build_id
                                                                WHERE d.document_key = %s ORDER BY b.recorded_at DESC, b.id DESC""", (key,))]
             return out
-        out["documents"] = self.documents(key)
+        out["documents"] = self.documents(key, tenant)
         if out["kind"] in ("table", "column"):  # what to know before querying it comes first
             from .joins import for_entry as joins_for
-            out = {**{f: out[f] for f in ("key", "kind", "title")}, "traps": self._traps([key])[key], **out, "joins": joins_for(self, key)}
+            out = {**{f: out[f] for f in ("key", "kind", "title")}, "traps": self._traps([key], tenant)[key], **out, "joins": joins_for(self, key, tenant)}
         if out["kind"] == "term":
             out["domain"] = self._linked(key, "in_domain", "up")
             out["meant_by"] = self._linked(key, "means", "down")  # the tables and columns that mean it
@@ -783,7 +828,7 @@ class Catalog:
             columns = self._summaries(self._columns(key))
             out["columns"] = [c for c in columns if not c.get("retired")]
             out["retired_columns"] = [c for c in columns if c.get("retired")]
-            out["copies"] = self._linked(key, "instance_of", "up")         # what this definition is copied to
+            out["copies"] = self._linked(key, "instance_of", "up")         # what this definition is copied to, each with its tenant
             out["copy_of"] = self._linked(key, "instance_of", "down")      # the definitions this table is a copy of
             out["foreign_keys"], out["referenced_by"] = self._foreign_keys(key)
             from .popularity import read_with, reads
@@ -791,11 +836,28 @@ class Catalog:
         out["terms"] = self._linked(key, "means", "up")
         if out["kind"] in ("table", "column"):
             from .quality import for_entry
-            found = for_entry(self, key)
+            found = for_entry(self, key, tenant=tenant)
             out["quality"] = {"status": found["status"], "results": found["results"]}
         if out["kind"] == "column":
             out["references"] = self._linked(key, "references", "up")
             out["referenced_by"] = self._linked(key, "references", "down")
+        if place["definition_table"]:  # a copy: its tenant, and what its definition says that it does not say itself
+            out |= {"tenant": place["tenant"]} if place["tenant"] else {}
+            if out["kind"] == "column":
+                out["copy_of"] = self._summaries([place["definition"]]) if place["definition"] else []
+            if place["definition"]:
+                said = self._required_head(place["definition"])["body"]
+                taken = [f for f in ("pii", *PRIVACY) if out.get(f) is None and said.get(f) is not None]
+                mine = {t["key"] for t in out["terms"]}
+                out |= {f: said[f] for f in taken}
+                out["terms"] += [{**t, "from_definition": True} for t in self._linked(place["definition"], "means", "up") if t["key"] not in mine]
+                out["from_definition"] = {"key": place["definition"], "fields": taken}
+        elif standing and tenant:
+            at = standing["rows"][0]
+            out["at_tenant"] = {k: v for k, v in at.items() if k not in ("claims", "joins")}
+            out["tenants"] = {"tenants": standing["tenants"], "registered": standing["registered"]}
+        elif standing:
+            out["tenants"] = {k: v for k, v in standing.items() if k not in ("key", "kind", "title", "definition")}
         return out
 
     def _foreign_keys(self, table: str) -> tuple[list[dict], list[dict]]:
@@ -826,61 +888,92 @@ class Catalog:
                                   JOIN entries t ON t.key = l.target_key WHERE l.source_revision = %s AND l.relation = 'describes'
                                   ORDER BY l.section NULLS FIRST, l.target_key""", (revision,)).fetchall()
         return [{**summary, "linked_revision": r["target_revision"], "changed_since": r["target_revision"] != r["head_revision"],
-                 "section": r["section"], "says": r["says"], "claims": [{"claim": c["kind"], **{f: c[f] for f in ("severity", "section", "says")}}
+                 "section": r["section"], "says": r["says"], "claims": [{"claim": c["kind"], **{f: c[f] for f in ("severity", "section", "says")},
+                                                                         **{f: c[f] for f in ("tenant", "value", "unit", "measure") if c.get(f) is not None}}
                                                                         for c in r["claims"] or [] if c["kind"]]}
                 for r, summary in zip(rows, self._summaries([r["target_key"] for r in rows]), strict=True)]
 
-    def documents(self, name: str) -> list[dict]:
+    def documents(self, name: str, tenant: str | None = None) -> list[dict]:
         """What documents say about an entry now, traps first: one row for each claim a page makes about it, with the
         part of the page, what it says, and the claim's kind (`claim`: trap, vocab, stat or coverage; None for what a
         page says without one) and `severity`. A column also gets what pages say about its table: every typed claim,
         and what a page says without a kind when it says nothing of the column itself. `changed_since`: the entry was
-        redefined after the page described it."""
-        key = self.resolve(name, DESCRIBED)
+        redefined after the page described it.
+
+        A claim that holds for one tenant names it (`tenant`). A copy of a definition also gets what pages say about
+        its definition, for every tenant and for its own, marked `from_definition`. A definition gets the claims for
+        every tenant; those of single tenants are rolled up in its `tenants`, and `tenant` adds that tenant's, with
+        what pages say about its registered copy."""
+        from . import tenants as of_tenants
+        key, tenant = self.resolve(name, DESCRIBED), of_tenants.clean(tenant)
         body = self._required_head(key)["body"]
-        through = [key] + ([body["table"]] if body["kind"] == "column" else [])
+        around = [key] + ([body["table"]] if body["kind"] == "column" else [])
+        found = of_tenants.sources(self, around, tenant)
+        through = [s for k in around for s in found.get(k) or [{"key": k, "via": None, "tenants": None, "tenant": None}]]
+        order = [s["key"] for s in through]
         rows = self.db.execute("""SELECT l.*, d.body ->> 'title' AS title, d.body ->> 'doc_kind' AS doc_kind FROM current_links l
                                   JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
-                                  WHERE l.relation = 'describes' AND l.target_key = ANY(%s) ORDER BY l.source_key""", (through,)).fetchall()
+                                  WHERE l.relation = 'describes' AND l.target_key = ANY(%s) ORDER BY l.source_key""", (order,)).fetchall()
         own = {r["source_key"] for r in rows if r["target_key"] == key}  # the pages that describe the entry itself
-        found = []
+        out = []
         for r in rows:
+            source = through[order.index(r["target_key"])]
             for c in r["claims"] or [{"kind": None, "severity": None, "section": r["section"], "says": r["says"]}]:
+                if source["tenants"] is not None and c.get("tenant") not in source["tenants"]:
+                    continue
                 if c["kind"] or r["target_key"] == key or r["source_key"] not in own:
-                    found.append({"document": r["source_key"], "title": r["title"], "doc_kind": r["doc_kind"], "section": c["section"], "says": c["says"],
-                                  "claim": c["kind"], "severity": c["severity"], "through": r["target_key"],
-                                  "changed_since": r["target_revision"] != r["target_head"]})
-        return sorted(found, key=lambda d: (*_trap_order(d), through.index(d["through"]), d["document"]))
+                    out.append({"document": r["source_key"], "title": r["title"], "doc_kind": r["doc_kind"], "section": c["section"], "says": c["says"],
+                                "claim": c["kind"], "severity": c["severity"], "through": r["target_key"],
+                                "changed_since": r["target_revision"] != r["target_head"], **of_tenants.marks(source, c.get("tenant"))})
+        return sorted(out, key=lambda d: (*_trap_order(d), order.index(d["through"]), d.get("tenant") or "", d["document"]))
 
-    def _traps(self, keys: list[str]) -> dict[str, list[dict]]:
+    def _traps(self, keys: list[str], tenant: str | None = None) -> dict[str, list[dict]]:
         """The traps documents record for each of these tables and columns, worst first: what looks right and is not.
         A table gets its columns' traps too, and a column its table's, since either is what a query of it meets.
-        `on` is the entry the page said it of."""
+        `on` is the entry the page said it of.
+
+        A trap that holds for one tenant names it (`tenant`). A copy also gets its definition's traps, for every
+        tenant and its own, marked `from_definition`. A definition gets the traps for every tenant, then those of
+        single tenants rolled up: one row for each thing said, with the `tenants` that say it and their `count`.
+        With `tenant`, it gets that tenant's instead, and those of the tenant's registered copy."""
         if not keys:
             return {}
+        from . import tenants as of_tenants
         heads = self._heads(keys)
         table_of = {k: heads[k]["body"]["table"] for k in keys if heads[k]["body"]["kind"] == "column"}
-        tables = {k for k in keys if heads[k]["body"]["kind"] == "table"}
+        found = of_tenants.sources(self, sorted({*keys, *table_of.values()}), tenant)
+        spots = {key: [*found[key], *(found[table_of[key]] if key in table_of else [])] for key in keys}
+        entries = sorted({s["key"] for among in spots.values() for s in among})
         rows = self.db.execute("""SELECT l.source_key, l.target_key, l.claims, l.target_revision <> l.target_head AS changed, d.body ->> 'title' AS title,
                                          CASE WHEN t.kind = 'column' THEN tr.body ->> 'table' END AS tbl
                                   FROM current_links l JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
                                   JOIN entries t ON t.key = l.target_key JOIN revisions tr ON tr.id = t.head_revision
                                   WHERE l.relation = 'describes' AND l.claims IS NOT NULL
                                     AND (l.target_key = ANY(%s) OR (t.kind = 'column' AND tr.body ->> 'table' = ANY(%s)))
-                                  ORDER BY l.target_key, l.source_key""", (sorted({*keys, *table_of.values()}), sorted(tables))).fetchall()
+                                  ORDER BY l.target_key, l.source_key""", (entries, [k for k in entries if k.startswith("table:")])).fetchall()
         own: dict[str, list[dict]] = {}
         of_columns: dict[str, list[dict]] = {}
         for r in rows:
             traps = [{"on": r["target_key"], "severity": c["severity"], "says": c["says"], "document": r["source_key"], "title": r["title"],
-                      "section": c["section"], "changed_since": r["changed"]} for c in r["claims"] if c["kind"] == "trap"]
+                      "section": c["section"], "changed_since": r["changed"], "tenant": c.get("tenant")} for c in r["claims"] if c["kind"] == "trap"]
             own.setdefault(r["target_key"], []).extend(traps)
-            if r["tbl"] in tables:
+            if r["tbl"]:
                 of_columns.setdefault(r["tbl"], []).extend(traps)
-        out = {}
+        out: dict[str, list[dict]] = {}
         for key in keys:
-            found = own.get(key, []) + (own.get(table_of[key], []) if key in table_of else of_columns.get(key, []))
-            out[key] = sorted(found, key=lambda t: (SEVERITIES.index(t["severity"] or "medium"), t["on"] != key, t["on"], t["document"]))
-        return out
+            out[key] = []
+            for source in spots[key]:  # a table's sources are tables, and give their columns' traps too
+                said = own.get(source["key"], []) + (of_columns.get(source["key"], []) if key not in table_of else [])
+                out[key] += [{**{k: v for k, v in t.items() if k != "tenant"}, **of_tenants.marks(source, t["tenant"])} for t in said
+                             if source["tenants"] is None or t["tenant"] in source["tenants"]]
+        rolled = {key: table_of.get(key, key) for key in keys if found[key][0]["tenants"] == {None}}  # definitions read for no one tenant
+        claims = of_tenants.tenant_claims(self, sorted(set(rolled.values())))
+        for key, table in rolled.items():
+            out[key] += [{"on": r["on"], "severity": r["severity"], "says": r["said"], "document": r["document"], "title": r["title"], "section": r["section"],
+                          "changed_since": r["changed_since"], "tenants": r["tenants"], "count": r["count"]}
+                         for r in of_tenants.rollups([c for c in claims[table] if c["claim"] == "trap" and (key == table or c["on"] in (key, table))])]
+        return {key: sorted(traps, key=lambda t: (SEVERITIES.index(t["severity"] or "medium"), t["on"] != key, "count" in t, t["on"], t["document"],
+                                                   t.get("tenant") or "")) for key, traps in out.items()}
 
     def lineage(self, name: str, direction: str = "both") -> dict:
         """Upstream: what a table or column is built from. Downstream: what a change to it reaches."""
@@ -933,6 +1026,12 @@ class Catalog:
         """Record that a model version relied on these documents, each at the revision current when it was trained."""
         from .vertex import rely
         return rely(self, name, version, documents, why)
+
+    def tenants(self, name: str, tenant: str | None = None, limit: int = 100) -> dict:
+        """A definition's tenants: how many have it, what differs between them rolled up, where their columns differ,
+        and a row per tenant. See `odcl.tenants`."""
+        from .tenants import for_definition
+        return for_definition(self, name, tenant, limit)
 
     def explain_model(self, name: str, version: str) -> dict:
         """One model version traced from its training task back to the raw column behind each input field."""
@@ -1027,10 +1126,12 @@ class Catalog:
                                          "WHERE %(key)s::text IS NULL OR b.project_key = %(key)s ORDER BY b.recorded_at DESC, b.id DESC", {"key": key})]
 
     # ---- lists -----------------------------------------------------------------------------------------------
-    def tables(self, layer: str | None = None, system: str | None = None, retired: bool = False, sort: str = "key") -> list[dict]:
+    def tables(self, layer: str | None = None, system: str | None = None, retired: bool = False, sort: str = "key", copies: bool = False) -> list[dict]:
         """Every table, by key: its layer and system, how many columns it has, how many projects depend on it, and
         when it last changed. Retired tables only with `retired`; retired columns are not counted. Each also says how many
-        query jobs read it in the last 30 days (`reads`), and `sort="reads"` puts the most read first."""
+        query jobs read it in the last 30 days (`reads`), and `sort="reads"` puts the most read first. A definition stands
+        for its copies and says how many tenants have it (`tenants`); a copy is listed only when a project used it, or
+        with `copies`, and names its `definition` and `tenant`."""
         require(sort in ("key", "reads"), "sort", "sort is key or reads")
         rows = self.db.execute(f"""
             SELECT e.key, r.recorded_at, coalesce(c.n, 0) AS columns
@@ -1040,10 +1141,14 @@ class Catalog:
             WHERE e.kind = 'table' AND (%(layer)s::text IS NULL OR r.body ->> 'layer' = %(layer)s)
               AND (%(system)s::text IS NULL OR r.body ->> 'system' = %(system)s) AND (%(retired)s OR NOT {retired_sql()})
             ORDER BY e.key""", {"layer": layer, "system": system, "retired": retired}).fetchall()
+        from . import tenants as of_tenants
         from .popularity import reads
+        hidden = set() if copies else of_tenants.hidden_copies(self)
+        rows = [r for r in rows if r["key"] not in hidden]
         used = reads(self, [r["key"] for r in rows])
         out = [{**summary, "columns": r["columns"], "changed": stamp(r["recorded_at"]), "reads": used[r["key"]]["reads"]}
                for r, summary in zip(rows, self._summaries([r["key"] for r in rows], users=True), strict=True)]
+        out = of_tenants.annotate(self, out)
         return sorted(out, key=lambda t: (-t["reads"], t["key"])) if sort == "reads" else out
 
     def set_terms(self, name: str, terms: list[str]) -> dict:
@@ -1073,7 +1178,8 @@ class Catalog:
 
     def set_instances(self, definition: str, patterns: list[str]) -> dict:
         """Say which tables are copies of a definition table, by glob patterns over their paths (t-*.sales.orders).
-        Each match is linked now, and a table registered later that matches is linked then. No patterns clears them."""
+        Each match is linked now, and a table registered later that matches is linked then. A pattern can name the part
+        of the path that is the tenant, t-{tenant}.sales.orders, so each copy knows its tenant. No patterns clears them."""
         body = self._required_head(self.resolve(definition, ("table",)))["body"]
         return self.put("table", {"path": body["path"], "instances": patterns}, merge=True)
 
@@ -1096,19 +1202,35 @@ class Catalog:
     def privacy(self, pii_only: bool = False, table: str | None = None) -> list[dict]:
         """Every column with what the catalog says about its privacy: whether it holds personal data, how it is
         scrubbed, its data category and how long it is kept. A column that names no category or retention of its own
-        takes its table's, and says which it took. With `pii_only`, only columns marked as personal data."""
+        takes its table's, and says which it took (`inherited`). A column of a copy takes what it does not say from
+        its definition's column, and its table from the definition's table, and says which (`from_definition`). With
+        `pii_only`, only columns marked as personal data."""
         table = self.resolve(table, ("table",)) if table else None
-        out = []
-        for r in self.db.execute("""
+        rows = self.db.execute("""
                 SELECT c.key, cr.body AS col, tr.body AS tbl FROM entries c JOIN revisions cr ON cr.id = c.head_revision
                 JOIN entries t ON t.key = cr.body ->> 'table' JOIN revisions tr ON tr.id = t.head_revision
                 WHERE c.kind = 'column' AND cr.body ->> 'kind' = 'column' AND (%(table)s::text IS NULL OR cr.body ->> 'table' = %(table)s)
-                  AND (NOT %(pii)s OR (cr.body ->> 'pii')::boolean) ORDER BY c.key""", {"table": table, "pii": pii_only}):
+                ORDER BY c.key""", {"table": table}).fetchall()
+        copy_of = {r["target_key"]: r["source_key"] for r in self.db.execute(
+            "SELECT source_key, target_key FROM current_links WHERE relation = 'instance_of' AND target_key = ANY(%s) ORDER BY source_key DESC",
+            (sorted({r["col"]["table"] for r in rows}),))}
+        defined = self._heads({*copy_of.values(), *(f"column:{copy_of[r['col']['table']][6:]}.{r['col']['name']}" for r in rows if r["col"]["table"] in copy_of)})
+        out = []
+        for r in rows:
             col, tbl = r["col"], r["tbl"]
-            inherited = [f for f in ("data_category", "retention") if col.get(f) is None and tbl.get(f) is not None]
-            out.append({"key": r["key"], "table": col["table"], "column": col["name"], "dtype": col.get("dtype"), "pii": col.get("pii"),
-                        "scrubbing": col.get("scrubbing"), **{f: col.get(f) or tbl.get(f) for f in ("data_category", "retention")},
-                        "owner": col.get("owner") or tbl.get("owner"), "table_pii": tbl.get("pii"), "inherited": inherited})
+            definition = copy_of.get(col["table"])
+            def_col = defined.get(f"column:{definition[6:]}.{col['name']}", {}).get("body", {}) if definition else {}
+            def_tbl = defined[definition]["body"] if definition else {}
+            mine = {f: col.get(f) if col.get(f) is not None else def_col.get(f) for f in ("pii", *PRIVACY)}
+            table_says = {f: tbl.get(f) if tbl.get(f) is not None else def_tbl.get(f) for f in ("pii", "data_category", "retention")}
+            if pii_only and not mine["pii"]:
+                continue
+            inherited = [f for f in ("data_category", "retention") if mine[f] is None and table_says[f] is not None]
+            taken = [f for f in ("pii", "scrubbing", "data_category", "retention")
+                     if (col.get(f) is None and def_col.get(f) is not None) or (f in inherited and tbl.get(f) is None)]
+            out.append({"key": r["key"], "table": col["table"], "column": col["name"], "dtype": col.get("dtype"), "pii": mine["pii"],
+                        "scrubbing": mine["scrubbing"], **{f: mine[f] if mine[f] is not None else table_says[f] for f in ("data_category", "retention")},
+                        "owner": col.get("owner") or tbl.get("owner"), "table_pii": table_says["pii"], "inherited": inherited, "from_definition": taken})
         return out
 
     def projects(self) -> list[dict]:

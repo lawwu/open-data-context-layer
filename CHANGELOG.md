@@ -7,6 +7,34 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+Run `odcl migrate` after upgrading (migration 0017).
+
+- One definition, many tenants. A table deployed once per tenant is read as its definition, and what the definition says
+  holds on every copy. See [Copies of one definition](docs/importing.md#copies-of-one-definition).
+  - **Tenants.** A pattern can say where the tenant is in a copy's path: `odcl instances core.hr.pay_lines
+    't-{tenant}.hr.pay_lines'`. A typed claim in a page can name a `tenant` (and a `stat` a `value` and a `measure`),
+    as a join already could.
+  - **Inheritance.** A copy and its columns show the definition's claims, joins, glossary terms, privacy fields and
+    data-quality results, marked `from_definition`, beside what the copy says itself. A fact that names a tenant
+    reaches only that tenant's copy.
+  - **Definition first.** `odcl find`, `find_data`, search and the tables list return a definition once, with `tenants`
+    ("in 2,360 tenants"), and leave out its copies unless a project or model version used one. `--copies` lists them
+    all. `find`, `show`, `docs`, `joins list` and their HTTP routes and MCP tools take `tenant` to read a definition
+    for one tenant: `get_entry(key, tenant="acme")` merges the definition's facts with acme's.
+  - **Roll-ups.** `odcl tenants DEFINITION`, `GET /v1/entries/{key}/tenants` and the `tenants_for` MCP tool sum up what
+    differs between tenants ("match rate 65%–96% at 6 tenants (median 93%)", "at 2 tenants: codes below 100 are test
+    codes", "12 tenants lack column pay_code_name") and then list each tenant. A definition's page has a "Tenants"
+    section.
+  - **Coverage without registering each copy.** `odcl import --coverage FILE` (`POST /v1/coverage`) reads which tenants
+    have a definition's table, with rows, dates and column names, from a JSON listing such as a query of
+    `INFORMATION_SCHEMA`.
+
+  What changes for existing catalogs: search and the tables list no longer return each copy of a definition (`--copies`
+  or `copies=true` does); a definition's `documents` and `joins` list what holds for every tenant, with joins that name
+  a tenant summed up under `tenants`; a copy's `privacy` fields, terms, documents, joins and quality results now include
+  its definition's; `odcl privacy export` has a `from_definition` column and `odcl privacy propose` leaves out columns
+  of copies.
+
 ## 0.4.0 (2026-12-09)
 
 Run `odcl migrate` after upgrading (migration 0016).
