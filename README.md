@@ -89,6 +89,7 @@ The same pages are on the [docs site](https://lawwu.github.io/open-data-context-
 | [Models and runs](docs/models-and-runs.md) | Dataset versions, model versions from Vertex AI Pipelines, OpenLineage |
 | [Serving, the web page and sign-in](docs/serving.md) | `odcl serve`, the JSON API, the lineage explorer, Docker, users, API tokens, single sign-on |
 | [For agents and from Python](docs/agents-and-python.md) | `odcl mcp` and the `Catalog` class |
+| [Exporting](docs/exporting.md) | The catalog as an Open Knowledge Format bundle: Markdown files that diff in git |
 | [Working with several people](docs/working-with-several-people.md) | Roles, and who should import and who should edit |
 | [Developing and releases](docs/developing.md) | Tests, how a release is cut, what is not built yet |
 | [Implementation plan](docs/implementation-plan.md) | Where it is going |
