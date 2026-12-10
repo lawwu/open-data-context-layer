@@ -355,11 +355,11 @@ class Catalog:
     def _instance_links(self, key: str, patterns: list[str]) -> list[dict]:
         """`instance_of` links from a definition table to every other table whose path one of its patterns matches,
         each with the tenant the pattern's {tenant} part gives it, when it has one."""
-        from .tenants import aliases, match
-        found = [(r, match(r["key"][6:], patterns)) for r in self.db.execute("SELECT key, head_revision FROM entries WHERE kind = 'table' ORDER BY key")
+        from .tenants import Patterns, aliases
+        copies = Patterns(patterns, aliases(self))  # a tenant is kept by its key, whichever of its names the path says
+        found = [(r, copies.match(r["key"][6:])) for r in self.db.execute("SELECT key, head_revision FROM entries WHERE kind = 'table' ORDER BY key")
                  if r["key"] != key]
-        canon = aliases(self) if any(tenant for _, (_, tenant) in found) else {}  # a tenant is kept by its key, whichever of its names the path says
-        return [{"relation": "instance_of", "to": r["key"], "revision": r["head_revision"], **({"tenant": canon.get(tenant, tenant)} if tenant else {})}
+        return [{"relation": "instance_of", "to": r["key"], "revision": r["head_revision"], **({"tenant": tenant} if tenant else {})}
                 for r, (matched, tenant) in found if matched]
 
     def _link_to_definitions(self, keys: list[str]) -> None:
@@ -484,8 +484,8 @@ class Catalog:
                         touched.add(written["key"])
                 if outer:
                     self._link_to_definitions(self._new_tables)
-                    from .templates import refresh
-                    refresh(self, touched)  # a template says what its copies share, so it follows them
+                    from .templates import follow
+                    follow(self, touched)  # a template says what its copies share, so it follows them
                 if withdraw:
                     counts |= self.withdraw(withdraw["importer"], seen, withdraw["scope"], tables=withdraw.get("tables", True))
             finally:
@@ -924,17 +924,16 @@ class Catalog:
                                   JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
                                   WHERE l.relation = 'describes' AND l.target_key = ANY(%s) ORDER BY l.source_key""", (order,)).fetchall()
         own = {r["source_key"] for r in rows if r["target_key"] == key}  # the pages that describe the entry itself
-        out, canon = [], of_tenants.aliases(self)  # a page keeps the name it wrote for a tenant: read it as the tenant's key
+        out, read = [], of_tenants.claims(self)
         for r in rows:
             source = through[order.index(r["target_key"])]
-            for c in r["claims"] or [{"kind": None, "severity": None, "section": r["section"], "says": r["says"]}]:
-                c = {**c, "tenant": canon.get(c["tenant"], c["tenant"])} if c.get("tenant") else c
-                if source["tenants"] is not None and c.get("tenant") not in source["tenants"]:
+            for c in read(r["claims"] or [{"kind": None, "severity": None, "section": r["section"], "says": r["says"]}]):
+                if source["tenants"] is not None and c["tenant"] not in source["tenants"]:
                     continue
                 if c["kind"] or r["target_key"] == key or r["source_key"] not in own:
                     out.append({"document": r["source_key"], "title": r["title"], "doc_kind": r["doc_kind"], "section": c["section"], "says": c["says"],
                                 "claim": c["kind"], "severity": c["severity"], "through": r["target_key"],
-                                "changed_since": r["target_revision"] != r["target_head"], **of_tenants.marks(source, c.get("tenant"))})
+                                "changed_since": r["target_revision"] != r["target_head"], **of_tenants.marks(source, c["tenant"])})
         return sorted(out, key=lambda d: (*_trap_order(d), order.index(d["through"]), d.get("tenant") or "", d["document"]))
 
     def _traps(self, keys: list[str], tenant: str | None = None) -> dict[str, list[dict]]:
@@ -963,11 +962,10 @@ class Catalog:
                                   ORDER BY l.target_key, l.source_key""", (entries, [k for k in entries if k.startswith("table:")])).fetchall()
         own: dict[str, list[dict]] = {}
         of_columns: dict[str, list[dict]] = {}
-        canon = of_tenants.aliases(self)
+        read = of_tenants.claims(self)
         for r in rows:
             traps = [{"on": r["target_key"], "severity": c["severity"], "says": c["says"], "document": r["source_key"], "title": r["title"],
-                      "section": c["section"], "changed_since": r["changed"], "tenant": canon.get(c.get("tenant"), c.get("tenant"))}
-                     for c in r["claims"] if c["kind"] == "trap"]
+                      "section": c["section"], "changed_since": r["changed"], "tenant": c["tenant"]} for c in read(r["claims"]) if c["kind"] == "trap"]
             own.setdefault(r["target_key"], []).extend(traps)
             if r["tbl"]:
                 of_columns.setdefault(r["tbl"], []).extend(traps)
@@ -1205,11 +1203,12 @@ class Catalog:
         of the path that is the tenant, t-{tenant}.sales.orders, so each copy knows its tenant. `exclude` keeps out
         what the patterns match and is no tenant's copy; it is kept as a pattern that starts with `!`. No patterns
         clears them."""
+        from .templates import settle
+        from .tenants import Patterns
         body = self._required_head(self.resolve(definition, ("table",)))["body"]
-        written = self.put("table", {"path": body["path"], "instances": [*patterns, *(f"!{e.removeprefix('!')}" for e in exclude or [])]}, merge=True)
+        written = self.put("table", {"path": body["path"], "instances": Patterns.spell(patterns, exclude)}, merge=True)
         if body.get("template"):
-            from .templates import sync
-            sync(self, written["key"])
+            settle(self, [written["key"]])
         return written
 
     def set_privacy(self, keys: list[str], **fields) -> list[dict]:

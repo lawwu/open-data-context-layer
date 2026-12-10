@@ -434,9 +434,12 @@ def _define_text(result, params):
 
 
 def _aliases_text(result, params):
-    return [f"{t['tenant']}" + (f"  also {', '.join(t['aliases'])}" if t["aliases"] else "") for t in result["tenants"]] + [
-        f"unresolved: {u['tenant']}  in {_count(u['definitions'], 'definition')}" + (f", e.g. {u['example']}" if u["example"] else "") for u in result["unresolved"]] or [
-        "No tenant is known by key. Say one with `odcl tenants alias TENANT [NAME...]`."]
+    if not result["tenants"]:
+        return ["No tenant is known by key. Say one with `odcl tenants alias TENANT [NAME...]`."]
+    known = [t["tenant"] + (f"  also {', '.join(t['aliases'])}" if t["aliases"] else "") for t in result["tenants"]]
+    unresolved = [f"unresolved: {u['tenant']}  in {_count(u['definitions'], 'definition')}" + (f", e.g. {u['example']}" if u["example"] else "")
+                  for u in result["unresolved"]]
+    return known + unresolved
 
 
 def _tenants_text(result, params):
@@ -960,7 +963,7 @@ def _ops() -> list[Operation]:
                   (Param("tenant", "the tenant's key, e.g. acme", cli="positional", metavar="TENANT", required=True),
                    Param("aliases", "its other names, e.g. acme-prod-4821; none makes the key known", kind="list", cli="positional", nargs="*", metavar="NAME")),
                   role="editor", cli="tenants alias", http="POST /v1/tenants/{tenant}/aliases",
-                  text=lambda r, p: [f"{r['tenant']}" + (f"  also {', '.join(r['aliases'])}" if r["aliases"] else "  (no other names)")]),
+                  text=lambda r, p: [r["tenant"] + (f"  also {', '.join(r['aliases'])}" if r["aliases"] else "  (no other names)")]),
         Operation("tenant_unalias", "take back names of tenants; a tenant's key takes all its names with it",
                   lambda c, aliases: _module("tenants").unalias(c, aliases),
                   (Param("aliases", kind="list", cli="positional", nargs="+", metavar="NAME", required=True),),

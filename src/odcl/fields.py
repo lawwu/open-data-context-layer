@@ -94,13 +94,14 @@ def _synonyms(catalog, kind, key, value):
 def _instances(catalog, kind, key, value):
     if value is None:
         return {}, []
-    from .tenants import TENANT
+    from .tenants import TENANT, Patterns
     patterns = sorted({i.lower().removeprefix("table:") for i in names(value, "instances", 50)})
-    require(all(GLOB.match(i.replace(TENANT, "*", 1)) for i in patterns if not i.startswith("!")), "instances",
+    said = Patterns(patterns)
+    require(all(GLOB.match(g.replace(TENANT, "*", 1)) for g in said.globs), "instances",
             "An instance pattern is a table path with * ? or [ ] in it, like t-*.sales.orders, or with the tenant's part named once: t-{tenant}.sales.orders")
-    require(all(GLOB.match(i[1:]) for i in patterns if i.startswith("!")), "instances",
+    require(all(GLOB.match(e) for e in said.exclusions), "instances",
             "An exclusion is ! and a table path, with * ? or [ ] in it if it names several: !features.bronze_pooled_*")
-    require(not patterns or any(not i.startswith("!") for i in patterns), "instances", "An exclusion keeps tables out of what a pattern matches: give a pattern too")
+    require(said.globs or not said.exclusions, "instances", "An exclusion keeps tables out of what a pattern matches: give a pattern too")
     return ({"instances": patterns} if patterns else {}), catalog._instance_links(key, patterns)
 
 
