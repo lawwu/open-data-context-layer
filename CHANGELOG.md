@@ -9,6 +9,15 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 Run `odcl migrate` after upgrading (migration 0016).
 
+- `odcl import --docs` keeps documents in step with a git repository. `--dry-run` works the import out and writes nothing:
+  it lists the pages it would add, change and retire and what would not resolve, and exits 1 when something does not, so a
+  pull request to the pages can be checked. `--install-hook` writes a git `post-merge` hook that imports after each pull,
+  in the background with a log, only on the default branch (or `--branch`) and only when the folder has no uncommitted
+  changes. It leaves a hook it did not write alone and prints the line to add, and never writes into a hooks folder
+  shared between repositories. An import now names the pages it read with uncommitted changes (`uncommitted`), whose
+  commit and link are of the page before them, and lists the pages it added, changed and retired (`pages`). See
+  [Keeping documents in step with a repository](docs/describing-data.md#keeping-documents-in-step-with-a-repository).
+
 - Typed claims: a `describes` item in a page's odcl block can say its `kind` (`trap`, `vocab`, `stat` or `coverage`) and a
   `severity` (`high`, `medium`, `low`), and a page can make several claims about one entry. A trap is something that looks
   right and is not, such as a table that sounds like the one you want and holds something else. Traps come first wherever

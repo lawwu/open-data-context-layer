@@ -118,26 +118,26 @@ def main(argv=None) -> int:
             from .mcp import Remote
             from .mcp import main as serve
             return serve(Remote(remote, token), args.allow_writes)
-        if server:  # through an odcl serve: no database credentials here, and writes are recorded as the token's user
-            from .mcp import Remote
-            op = operation(args.op)
-            params = prepare(op, {p.name: getattr(args, p.name, None) for p in op.params})
-            remote = Remote(server, token)
-            result = through_server(remote, op, params)
-            print(json.dumps(result, indent=2, default=str) if args.json else "\n".join(op.lines(result, params)))
-            return 0
-        with Catalog(args.database_url, args.actor, token=token) as catalog:
-            if args.command == "mcp":
-                from .mcp import main as serve
+        if args.command == "mcp":
+            from .mcp import main as serve
+            with Catalog(args.database_url, args.actor, token=token) as catalog:
                 return serve(catalog, args.allow_writes)
-            op = operation(args.op)
-            params = prepare(op, {p.name: getattr(args, p.name, None) for p in op.params})
-            result = op.run(catalog, **params)
+        op = operation(args.op)
+        params = prepare(op, {p.name: getattr(args, p.name, None) for p in op.params})
+        result = op.here(params) if op.here else None  # what needs no catalog, such as writing a git hook
+        if result is not None:
+            pass
+        elif server:  # through an odcl serve: no database credentials here, and writes are recorded as the token's user
+            from .mcp import Remote
+            result = through_server(Remote(server, token), op, params)
+        else:
+            with Catalog(args.database_url, args.actor, token=token) as catalog:
+                result = op.run(catalog, **params)
     except CatalogError as e:
         print(f"odcl: {e}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, default=str) if args.json else "\n".join(op.lines(result, params)))
-    return 0
+    return 1 if op.failed and op.failed(result, params) else 0
 
 
 if __name__ == "__main__":
