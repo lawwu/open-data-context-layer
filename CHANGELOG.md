@@ -7,7 +7,21 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
-Run `odcl migrate` after upgrading (migration 0017).
+Run `odcl migrate` after upgrading (migrations 0017 and 0018).
+
+- Rows, size and freshness. What was measured of a table is kept beside its entry, so a table that grew is not a new
+  revision. See [What was measured of a table](docs/importing.md#what-was-measured-of-a-table).
+  - `odcl import --bigquery` keeps what `tables.get` already said and odcl used to drop: rows, bytes, when the data was
+    last modified, partitions, expiry and the storage breakdown.
+  - `odcl show` and `get_entry` say `measured` on a table; `odcl find`, `find_data`, search and the tables list say rows,
+    bytes and last modified on each table that has a reading; a table's page lists them. `odcl measurements TABLE` and
+    `GET /v1/entries/{key}/measurements` list the readings, one per time the numbers differed.
+  - `odcl import --measurements FILE` and `POST /v1/measurements` take readings from anything, including tables as
+    `sounding export` prints them, dated when Sounding harvested them.
+  - A BigQuery table that must be filtered on its partition column says so as a trap (`source: bigquery`, no document).
+    Importing such a table again is one new revision of it, since `require_partition_filter` is now kept.
+  - `odcl import --coverage` reads tables as `sounding export` prints them, so a Sounding harvest says which tenants
+    have a definition's table. A listing can be JSON objects one after another, as well as a list or JSON Lines.
 
 - One definition, many tenants. A table deployed once per tenant is read as its definition, and what the definition says
   holds on every copy. See [Copies of one definition](docs/importing.md#copies-of-one-definition).

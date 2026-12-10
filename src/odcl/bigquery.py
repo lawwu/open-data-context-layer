@@ -53,12 +53,13 @@ def table_entries(found: dict) -> list[tuple[str, dict]]:
     """(kind, payload) entries for one table Sounding read: the table, then every field by dotted path.
 
     Only what defines the table is kept. Row counts, sizes and modification times change with the data and
-    would make every import a new revision."""
+    would make every import a new revision: `measured` keeps those beside the entry instead."""
     table = found["table"]
     snapshot = (table["resource"].get("snapshotDefinition") or {}).get("snapshotTime")
     where = {"fqn": table["fqn"], "location": table.get("location"), "base_table": table.get("base_table"),
              "base_kind": table.get("base_kind"), "snapshot_time": snapshot, "partitioning": table.get("partitioning"),
-             "clustering": table.get("clustering")}
+             "clustering": table.get("clustering"),
+             "require_partition_filter": table.get("require_partition_filter") or None}
     entries = [("table", {"path": table["fqn"], "description": (table.get("description") or "")[:4000] or None, "system": "bigquery",
                           "type": (table.get("type") or "table").lower(), "source": {"bigquery": {k: v for k, v in where.items() if v is not None}}})]
     for column in found["columns"]:
@@ -85,7 +86,15 @@ def import_tables(catalog: Catalog, tables: list[str], *, client) -> dict:
     with catalog.importing("bigquery", tables=[t["table"]["fqn"] for t in found]) as imp:
         imp.extend(entries + references)
         imp.unresolved(*unresolved)
+    from . import measurements
+    measurements.record(catalog, measured(found), "bigquery")
     return imp.result
+
+
+def measured(found: list[dict]) -> list[dict]:
+    """What `tables.get` said of each table that changes with its data: rows, bytes, when it was last modified."""
+    return [{"table": t["fqn"], "rows": t.get("num_rows"), "bytes": t.get("num_bytes"), "modified": t.get("modified"), "partitions": t.get("num_partitions"),
+             "expires": t.get("expires"), "storage": t.get("storage")} for t in (f["table"] for f in found)]
 
 
 def snapshot(fqn: str, *, client) -> dict:
