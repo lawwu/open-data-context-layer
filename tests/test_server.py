@@ -65,6 +65,7 @@ def test_reads_answer_what_the_catalog_answers(catalog, serve):
     assert get(f"{api}/entries/{quote('churn.bronze.accounts', safe='')}/used-by") == catalog.used_by("churn.bronze.accounts")
     assert get(f"{api}/overview")["counts"] == catalog.overview()["counts"]
     assert get(f"{api}/tables?layer=gold") == catalog.tables(layer="gold")
+    assert get(f"{api}/tables/page?layer=gold&limit=1") == catalog.table_page(layer="gold", limit=1)
     assert get(f"{api}/projects") == catalog.projects()
 
 

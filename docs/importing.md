@@ -59,6 +59,8 @@ uv run odcl popular --since 30d            # the most read tables, registered or
 ```
 
 - The tables list has a `reads` column (last 30 days) and sorts by it (`sort=reads` over HTTP, "most read first" on the web page).
+- Reads are counted by whole UTC days, into one row per table and day, when the job history is synced. "The last 30 days" is today and the
+  30 days before it, and a script that runs past midnight UTC counts on both days.
 - Search lifts a match on a much-read table, or a column of one, a little: by `1 + 0.1·ln(1 + reads)`, enough to order close matches and not to put a poor match on top.
 - A table's page and `get` have `usage`: its reads, query shapes and last read, and the tables most often read by the same jobs ("often read with"), which is how people find what to join it to.
 - The job history does not keep who ran a query, so neither does this. `GET /v1/popular?since=&limit=`.
