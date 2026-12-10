@@ -223,12 +223,13 @@ def _execution(db, row: dict) -> int:
         RETURNING id""", row))["id"]
 
 
-def import_invocation(catalog: Catalog, name: str, *, client) -> dict:
+def import_invocation(catalog: Catalog, name: str, *, client, templates: bool = False) -> dict:
     """Register what an invocation's compilation result defines, and record the invocation and its actions as runs.
 
     Definitions are applied only when this compilation is at least as new as the newest one already imported for
     the repository, so importing an old invocation late never turns definitions back. Its runs are still
-    recorded, without a pinned definition."""
+    recorded, without a pinned definition. With `templates`, tables one file builds once per tenant the catalog
+    knows are registered as copies of one template definition (see `odcl.templates`)."""
     catalog.allow("importer")
     from psycopg.types.json import Jsonb
     found = NAME.match(name or "")
@@ -258,6 +259,13 @@ def import_invocation(catalog: Catalog, name: str, *, client) -> dict:
                 imp.extend(definitions.entries)
                 imp.unresolved(*definitions.unresolved)
             counts = imp.result
+            if templates:  # tables one file builds once per known tenant are copies of one template
+                from . import templates as of_templates
+                from .tenants import aliases
+                found = of_templates.write(catalog, of_templates.detect(
+                    [{"path": fqn(a["target"]), "file": a.get("filePath"), "sql": a["relation"].get("selectQuery")} for a in compiled
+                     if a.get("relation") and fqn(a.get("target"))], aliases(catalog)))
+                counts = {**counts, "templates": found["templates"], "skipped": [*counts["skipped"], *found["skipped"]]}
         else:
             counts = empty()
         timing = invocation.get("invocationTiming") or {}

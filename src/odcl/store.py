@@ -355,10 +355,11 @@ class Catalog:
     def _instance_links(self, key: str, patterns: list[str]) -> list[dict]:
         """`instance_of` links from a definition table to every other table whose path one of its patterns matches,
         each with the tenant the pattern's {tenant} part gives it, when it has one."""
-        from .tenants import match
+        from .tenants import aliases, match
         found = [(r, match(r["key"][6:], patterns)) for r in self.db.execute("SELECT key, head_revision FROM entries WHERE kind = 'table' ORDER BY key")
                  if r["key"] != key]
-        return [{"relation": "instance_of", "to": r["key"], "revision": r["head_revision"], **({"tenant": tenant} if tenant else {})}
+        canon = aliases(self) if any(tenant for _, (_, tenant) in found) else {}  # a tenant is kept by its key, whichever of its names the path says
+        return [{"relation": "instance_of", "to": r["key"], "revision": r["head_revision"], **({"tenant": canon.get(tenant, tenant)} if tenant else {})}
                 for r, (matched, tenant) in found if matched]
 
     def _link_to_definitions(self, keys: list[str]) -> None:
@@ -406,7 +407,7 @@ class Catalog:
         assert path is not None
         key = f"document:{repository}/{path}".lower()
         require(DOCUMENT.match(key.removeprefix("document:")), "path", "A document is named by its repository and path: letters, digits, _ - . / and @")
-        from .tenants import clean, measured
+        from .tenants import measured, named
         links: dict[str, dict] = {}
         claims: dict[str, list[dict]] = {}
         for d in p.get("describes") or []:
@@ -419,7 +420,7 @@ class Catalog:
             require(severity is None or severity in SEVERITIES, "severity", f"severity is one of: {', '.join(SEVERITIES)}")
             require(claim or not severity, "severity", "Only a claim with a kind has a severity")
             require(said or not claim, "says", f"A {claim} says what it is, in one line")
-            tenant, (value, unit) = clean(d.get("tenant")), measured(d.get("value"))
+            tenant, (value, unit) = named(self, d.get("tenant")), measured(d.get("value"))
             measure = text(str(d["measure"]) if d.get("measure") else None, "measure", 100, optional=True)
             require(claim or not tenant, "tenant", "Only a claim with a kind names a tenant")
             require(claim == "stat" or (value is None and not measure), "value", "Only a stat has a value and a measure")
@@ -467,6 +468,7 @@ class Catalog:
         self.allow("importer")
         counts = {"added": 0, "changed": 0, "unchanged": 0}
         seen: set[str] = set()
+        touched: set[str] = set()
         outer = self._new_tables is None
         with self.db.transaction():
             self._lock_all()
@@ -478,8 +480,12 @@ class Catalog:
                     written = self.put(kind, payload, merge)
                     counts[written["change"]] += 1
                     seen.add(written["key"])
+                    if written["change"] != "unchanged":
+                        touched.add(written["key"])
                 if outer:
                     self._link_to_definitions(self._new_tables)
+                    from .templates import refresh
+                    refresh(self, touched)  # a template says what its copies share, so it follows them
                 if withdraw:
                     counts |= self.withdraw(withdraw["importer"], seen, withdraw["scope"], tables=withdraw.get("tables", True))
             finally:
@@ -747,7 +753,7 @@ class Catalog:
         from . import tenants as of_tenants
         require(kind is None or kind in KINDS, "kind", f"kind is one of: {', '.join(KINDS)}")
         require(isinstance(query, str) and len(query) <= 300, "query", "Search with at most 300 characters")
-        tenant = of_tenants.clean(tenant)
+        tenant = of_tenants.named(self, tenant)
         words = TOKEN.findall(query.lower())
         said = {"words": " & ".join(w + ":*" for w in words), "kind": kind}
         hits: LiteralString = ("SELECT e.key, e.kind, e.head_revision, ts_rank(e.search, q) AS rank FROM entries e, to_tsquery('simple', %(words)s) q "
@@ -788,7 +794,7 @@ class Catalog:
         `tenant`, a definition is read for that tenant: its own facts for every tenant and for that one, merged with
         those of the tenant's copy when it is registered, and `at_tenant` says what the tenant has of it."""
         from . import tenants as of_tenants
-        key, tenant = self.resolve(name), of_tenants.clean(tenant)
+        key, tenant = self.resolve(name), of_tenants.named(self, tenant)
         out = self._view(self._head(key))
         del out["links"]
         out["history"] = [{"revision": r["id"], "registered_by": r["actor"], "at": stamp(r["recorded_at"])} for r in self.db.execute(
@@ -908,7 +914,7 @@ class Catalog:
         every tenant; those of single tenants are rolled up in its `tenants`, and `tenant` adds that tenant's, with
         what pages say about its registered copy."""
         from . import tenants as of_tenants
-        key, tenant = self.resolve(name, DESCRIBED), of_tenants.clean(tenant)
+        key, tenant = self.resolve(name, DESCRIBED), of_tenants.named(self, tenant)
         body = self._required_head(key)["body"]
         around = [key] + ([body["table"]] if body["kind"] == "column" else [])
         found = of_tenants.sources(self, around, tenant)
@@ -918,10 +924,11 @@ class Catalog:
                                   JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
                                   WHERE l.relation = 'describes' AND l.target_key = ANY(%s) ORDER BY l.source_key""", (order,)).fetchall()
         own = {r["source_key"] for r in rows if r["target_key"] == key}  # the pages that describe the entry itself
-        out = []
+        out, canon = [], of_tenants.aliases(self)  # a page keeps the name it wrote for a tenant: read it as the tenant's key
         for r in rows:
             source = through[order.index(r["target_key"])]
             for c in r["claims"] or [{"kind": None, "severity": None, "section": r["section"], "says": r["says"]}]:
+                c = {**c, "tenant": canon.get(c["tenant"], c["tenant"])} if c.get("tenant") else c
                 if source["tenants"] is not None and c.get("tenant") not in source["tenants"]:
                     continue
                 if c["kind"] or r["target_key"] == key or r["source_key"] not in own:
@@ -956,9 +963,11 @@ class Catalog:
                                   ORDER BY l.target_key, l.source_key""", (entries, [k for k in entries if k.startswith("table:")])).fetchall()
         own: dict[str, list[dict]] = {}
         of_columns: dict[str, list[dict]] = {}
+        canon = of_tenants.aliases(self)
         for r in rows:
             traps = [{"on": r["target_key"], "severity": c["severity"], "says": c["says"], "document": r["source_key"], "title": r["title"],
-                      "section": c["section"], "changed_since": r["changed"], "tenant": c.get("tenant")} for c in r["claims"] if c["kind"] == "trap"]
+                      "section": c["section"], "changed_since": r["changed"], "tenant": canon.get(c.get("tenant"), c.get("tenant"))}
+                     for c in r["claims"] if c["kind"] == "trap"]
             own.setdefault(r["target_key"], []).extend(traps)
             if r["tbl"]:
                 of_columns.setdefault(r["tbl"], []).extend(traps)
@@ -1190,12 +1199,18 @@ class Catalog:
                  "status": r["body"].get("status"), "synonyms": r["body"].get("synonyms") or [], "domain": r["domain"], "meant_by": r["meant_by"]}
                 for r in rows if domain is None or r["domain"] == domain]
 
-    def set_instances(self, definition: str, patterns: list[str]) -> dict:
+    def set_instances(self, definition: str, patterns: list[str], exclude: list[str] | None = None) -> dict:
         """Say which tables are copies of a definition table, by glob patterns over their paths (t-*.sales.orders).
         Each match is linked now, and a table registered later that matches is linked then. A pattern can name the part
-        of the path that is the tenant, t-{tenant}.sales.orders, so each copy knows its tenant. No patterns clears them."""
+        of the path that is the tenant, t-{tenant}.sales.orders, so each copy knows its tenant. `exclude` keeps out
+        what the patterns match and is no tenant's copy; it is kept as a pattern that starts with `!`. No patterns
+        clears them."""
         body = self._required_head(self.resolve(definition, ("table",)))["body"]
-        return self.put("table", {"path": body["path"], "instances": patterns}, merge=True)
+        written = self.put("table", {"path": body["path"], "instances": [*patterns, *(f"!{e.removeprefix('!')}" for e in exclude or [])]}, merge=True)
+        if body.get("template"):
+            from .templates import sync
+            sync(self, written["key"])
+        return written
 
     def set_privacy(self, keys: list[str], **fields) -> list[dict]:
         """Say whether tables or columns hold personal data, how they are scrubbed, their data category or how long they

@@ -68,6 +68,7 @@ def pairs(on) -> list[tuple[str, str]]:
 def check(catalog: Catalog, join: dict) -> dict:
     """One join as given, checked: its columns resolved and pinned, its fields in the shape they are kept in. `said`
     is the part a page's revision keeps, without the pins."""
+    from .tenants import named
     require(isinstance(join, dict), "joins", "A join is an object: on, works, match_rate, tenant, query, measured, says")
     resolved = [(catalog.resolve(left, ("column",)), catalog.resolve(right, ("column",))) for left, right in pairs(join.get("on"))]
     require(len(set(resolved)) == len(resolved), "on", "A join names each column pair once")
@@ -81,7 +82,7 @@ def check(catalog: Catalog, join: dict) -> dict:
     require(isinstance(works, bool), "works", "works is yes or no")
     measured = _day(join.get("measured"))
     said = {"on": [list(pair) for pair in resolved], "works": works, "match_rate": _rate(join.get("match_rate")),
-            "tenant": text(join.get("tenant"), "tenant", 200, optional=True), "query": text(join.get("query"), "query", 20_000, optional=True),
+            "tenant": named(catalog, text(join.get("tenant"), "tenant", 200, optional=True)), "query": text(join.get("query"), "query", 20_000, optional=True),
             "measured": measured.isoformat() if measured else None, "section": text(join.get("section"), "section", 200, optional=True),
             "says": text(join.get("says"), "says", 500, optional=True)}
     require(works or said["says"] or said["match_rate"] is not None, "says", "Say why the join does not work, or the match rate that shows it")
@@ -163,8 +164,8 @@ def for_entry(catalog: Catalog, name: str, tenant: str | None = None) -> list[di
     A copy of a definition also gets the definition's joins, those measured for every tenant and for its own, marked
     `from_definition`. A definition gets the joins measured for every tenant; those of single tenants are rolled up in
     its `tenants` (see `odcl.tenants`), and `tenant` adds that tenant's, with the ones on its registered copy."""
-    from .tenants import clean, sources
-    key, tenant = catalog.resolve(name, ("table", "column")), clean(tenant)
+    from .tenants import clean, named, sources
+    key, tenant = catalog.resolve(name, ("table", "column")), named(catalog, tenant)
     body = catalog._required_head(key)["body"]
     table = body["table"] if body["kind"] == "column" else key
     found = sources(catalog, [key, table], tenant)

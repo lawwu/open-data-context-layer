@@ -47,6 +47,20 @@ def _add_params(target: argparse.ArgumentParser, op: Operation) -> None:
         where.add_argument(p.flag, dest=p.name, **options)
 
 
+PLAIN = {op.cli for op in OPERATIONS if op.cli and " " not in op.cli}  # the commands that are one word
+UNDER = {tuple(op.cli.split(" ", 1)) for op in OPERATIONS if op.cli and " " in op.cli and op.cli.split(" ", 1)[0] in PLAIN}
+
+
+def _joined(argv: list[str]) -> list[str]:
+    """`tenants alias acme` as the parser knows it: the command and the one under it as a single word."""
+    for i, (word, following) in enumerate(zip(argv, argv[1:], strict=False)):
+        if (word, following) in UNDER:
+            return [*argv[:i], f"{word} {following}", *argv[i + 2:]]
+        if word in PLAIN:
+            break
+    return argv
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="odcl", description="What data exists, how it connects, and which projects use it.")
     p.add_argument("--database-url", metavar="URL", help="the PostgreSQL database (default: $ODCL_DATABASE_URL)")
@@ -60,7 +74,9 @@ def parser() -> argparse.ArgumentParser:
         if not op.cli:
             continue
         group, _, command = op.cli.partition(" ")
-        if command:
+        if command and group in PLAIN:  # a command that also has commands under it: `tenants KEY`, and `tenants alias`
+            s = sub.add_parser(op.cli, help=op.help)
+        elif command:
             if group not in groups:
                 groups[group] = sub.add_parser(group, help=GROUPS[group]).add_subparsers(dest="what", required=True)
             s = groups[group].add_parser(command, help=op.help)
@@ -104,7 +120,7 @@ def _serve(args) -> int:
 
 
 def main(argv=None) -> int:
-    args = parser().parse_args(argv)
+    args = parser().parse_args(_joined(list(sys.argv[1:] if argv is None else argv)))
     try:
         if args.command == "migrate":
             applied = migrate(args.database_url)
