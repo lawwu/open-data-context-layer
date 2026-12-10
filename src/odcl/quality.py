@@ -124,14 +124,19 @@ def latest(catalog: Catalog, keys: list[str], at: datetime | None = None) -> lis
     return [_view(r) for r in rows]
 
 
-def for_entry(catalog: Catalog, name: str, at=None) -> dict:
-    """The newest result of each test on a table (and its columns) or a column, as of `at`."""
+def for_entry(catalog: Catalog, name: str, at=None, tenant: str | None = None) -> dict:
+    """The newest result of each test on a table (and its columns) or a column, as of `at`. A copy of a definition
+    also gets the results of the tests on its definition, marked `from_definition`; a definition read with `tenant`
+    also gets those on that tenant's registered copy, marked with the `tenant`."""
+    from .tenants import clean, marks, sources
     key = catalog.resolve(name, ("table", "column"))
     if isinstance(at, str):
         from .times import moment
         at = moment(at, "at")
-    keys = [key, *(r["entry_key"] for r in catalog.history.columns(key))] if key.startswith("table:") else [key]
-    found = latest(catalog, keys, at)
+    found = []
+    for source in sources(catalog, [key], clean(tenant))[key]:
+        keys = [source["key"], *(r["entry_key"] for r in catalog.history.columns(source["key"]))] if key.startswith("table:") else [source["key"]]
+        found += [{**r, **(marks(source) if source["via"] else {})} for r in latest(catalog, keys, at)]
     return {"key": key, "at": stamp(at) if at else None, "results": found,
             "failing": [r for r in found if r["status"] in BAD], "status": _status(found)}
 

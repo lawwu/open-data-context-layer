@@ -86,7 +86,8 @@ def _judge(name: str, said: set[str], table_words: set[str]) -> tuple[str, str, 
 
 def propose(catalog: Catalog, table: str | None = None, everything: bool = False, minimum: str = "low") -> list[dict]:
     """Proposed `pii` and `data_category` for columns that say nothing about `pii` yet (every column with `everything`),
-    at `minimum` confidence or above. Writes nothing."""
+    at `minimum` confidence or above. Writes nothing. A copy of a definition takes its definition's privacy fields, so
+    its columns are proposed for only when `table` names it."""
     require(minimum in LEVELS, "confidence", f"A confidence is one of: {', '.join(LEVELS)}")
     table = catalog.resolve(table, ("table",)) if table else None
     out = []
@@ -99,7 +100,9 @@ def propose(catalog: Catalog, table: str | None = None, everything: bool = False
             FROM entries c JOIN revisions cr ON cr.id = c.head_revision JOIN entries t ON t.key = cr.body ->> 'table'
             JOIN revisions tr ON tr.id = t.head_revision
             WHERE c.kind = 'column' AND cr.body ->> 'kind' = 'column' AND NOT {retired_sql('cr')}
-              AND (%(table)s::text IS NULL OR cr.body ->> 'table' = %(table)s) ORDER BY c.key""", {"table": table}):
+              AND (%(table)s::text IS NULL OR cr.body ->> 'table' = %(table)s)
+              AND (%(table)s::text IS NOT NULL OR NOT EXISTS (SELECT 1 FROM current_links i WHERE i.relation = 'instance_of' AND i.target_key = t.key))
+            ORDER BY c.key""", {"table": table}):
         col, tbl = r["col"], r["tbl"]
         if col.get("pii") is not None and not everything:
             continue

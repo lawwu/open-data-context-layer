@@ -109,7 +109,7 @@ def record(catalog: Catalog, on, *, works=True, match_rate=None, tenant=None, qu
         join = check(catalog, {"on": on, "works": works, "match_rate": match_rate, "tenant": tenant, "query": query,
                                "measured": measured or date.today().isoformat(), "says": says})
         [made] = keep(catalog, [join])
-    return next(j for j in for_entry(catalog, join["left_table"]) if j["id"] == made)
+    return next(j for j in for_entry(catalog, join["left_table"], join["said"]["tenant"]) if j["id"] == made)
 
 
 def retract(catalog: Catalog, join: int) -> dict:
@@ -127,31 +127,57 @@ def retract(catalog: Catalog, join: int) -> dict:
     return {"join": join, "retracted": True, "left_table": row["left_table"], "right_table": row["right_table"]}
 
 
-def for_entry(catalog: Catalog, name: str) -> list[dict]:
-    """The joins measured on a table, or through a column, as they stand now: the ones that do not work first, then
-    the most recently measured. `changed_since`: a column of the join was redefined after it was recorded."""
-    key = catalog.resolve(name, ("table", "column"))
-    body = catalog._required_head(key)["body"]
-    table = body["table"] if body["kind"] == "column" else key
+def standing(catalog: Catalog, tables: list[str]) -> list[dict]:
+    """The rows of the joins on any of these tables as they stand now, newest first: a page's while that revision is
+    its head, and of those recorded by hand the newest of the same columns and tenant, unless retracted."""
     rows = catalog.db.execute("""SELECT j.*, d.body ->> 'title' AS title FROM joins j
                                  LEFT JOIN entries e ON e.key = j.document_key LEFT JOIN revisions d ON d.id = e.head_revision
-                                 WHERE (j.left_table = %s OR j.right_table = %s) AND j.retracted_at IS NULL
+                                 WHERE (j.left_table = ANY(%s) OR j.right_table = ANY(%s)) AND j.retracted_at IS NULL
                                    AND (j.document_key IS NULL OR e.head_revision = j.document_revision)
-                                 ORDER BY j.recorded_at DESC, j.id DESC""", (table, table)).fetchall()
+                                 ORDER BY j.recorded_at DESC, j.id DESC""", (tables, tables)).fetchall()
     latest, found = set(), []
     for r in rows:
         columns = tuple((p["left"], p["right"]) for p in r["pairs"])
-        if body["kind"] == "column" and not any(key in pair for pair in columns):
-            continue
-        if r["document_key"] is None:  # by hand: the newest of the same columns and tenant stands
+        if r["document_key"] is None:
             if (columns, r["tenant"]) in latest:
                 continue
             latest.add((columns, r["tenant"]))
         found.append(r)
-    heads = catalog._heads({p[side] for r in found for p in r["pairs"] for side in ("left", "right")})
-    out = [{"id": r["id"], "left_table": r["left_table"], "right_table": r["right_table"],
-            "on": [{"left": p["left"], "right": p["right"]} for p in r["pairs"]], "works": r["outcome"] == "works", "match_rate": r["match_rate"],
-            "tenant": r["tenant"], "query": r["query"], "measured": r["measured_on"].isoformat() if r["measured_on"] else None, "says": r["says"],
-            "document": r["document_key"], "title": r["title"], "section": r["section"], "recorded_by": r["recorded_by"], "recorded_at": stamp(r["recorded_at"]),
-            "changed_since": any(heads[p[side]]["id"] != p[f"{side}_revision"] for p in r["pairs"] for side in ("left", "right"))} for r in found]
+    return found
+
+
+def view(catalog: Catalog, rows: list[dict]) -> list[dict]:
+    """Join rows as they are answered. `changed_since`: a column of the join was redefined after it was recorded."""
+    heads = catalog._heads({p[side] for r in rows for p in r["pairs"] for side in ("left", "right")})
+    return [{"id": r["id"], "left_table": r["left_table"], "right_table": r["right_table"],
+             "on": [{"left": p["left"], "right": p["right"]} for p in r["pairs"]], "works": r["outcome"] == "works", "match_rate": r["match_rate"],
+             "tenant": r["tenant"], "query": r["query"], "measured": r["measured_on"].isoformat() if r["measured_on"] else None, "says": r["says"],
+             "document": r["document_key"], "title": r["title"], "section": r["section"], "recorded_by": r["recorded_by"], "recorded_at": stamp(r["recorded_at"]),
+             "changed_since": any(heads[p[side]]["id"] != p[f"{side}_revision"] for p in r["pairs"] for side in ("left", "right"))} for r in rows]
+
+
+def for_entry(catalog: Catalog, name: str, tenant: str | None = None) -> list[dict]:
+    """The joins measured on a table, or through a column, as they stand now: the ones that do not work first, then
+    the most recently measured. `changed_since`: a column of the join was redefined after it was recorded.
+
+    A copy of a definition also gets the definition's joins, those measured for every tenant and for its own, marked
+    `from_definition`. A definition gets the joins measured for every tenant; those of single tenants are rolled up in
+    its `tenants` (see `odcl.tenants`), and `tenant` adds that tenant's, with the ones on its registered copy."""
+    from .tenants import clean, sources
+    key, tenant = catalog.resolve(name, ("table", "column")), clean(tenant)
+    body = catalog._required_head(key)["body"]
+    table = body["table"] if body["kind"] == "column" else key
+    found = sources(catalog, [key, table], tenant)
+    through = {s["key"]: s for s in reversed(found[table])}  # the tables whose joins count here, the entry's own last so it wins
+    columns = {s["key"] for s in found[key]}
+    out = []
+    for j in view(catalog, standing(catalog, list(through))):
+        sides = [through[t] for t in (j["left_table"], j["right_table"]) if t in through]
+        source = next((side for side in sides if side["via"] is None), sides[0])
+        measured_in = clean(j["tenant"])
+        if source["tenants"] is not None and measured_in not in source["tenants"]:
+            continue
+        if body["kind"] == "column" and not any(c in (p["left"], p["right"]) for p in j["on"] for c in columns):
+            continue
+        out.append({**j, **({"from_definition": True} if source["via"] == "definition" else {})})
     return sorted(out, key=lambda j: (j["works"], -(date.fromisoformat(j["measured"]).toordinal() if j["measured"] else 0), -j["id"]))

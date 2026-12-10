@@ -46,7 +46,7 @@ def test_each_adapter_offers_what_the_table_says():
 def test_prepare_fills_defaults_joins_words_and_reads_strings():
     find = next(op for op in OPERATIONS if op.name == "find")
     assert prepare(find, {"query": ["plan", "tier"], "limit": "10", "retired": "true"}) == {
-        "query": "plan tier", "kind": None, "layer": None, "limit": 10, "retired": True}
+        "query": "plan tier", "kind": None, "layer": None, "limit": 10, "retired": True, "tenant": None, "copies": None}
     assert prepare(find, {})["limit"] == 50
     with pytest.raises(Exception, match="whole number"):
         prepare(find, {"limit": "many"})

@@ -4,8 +4,8 @@ Every read delegates to the `Catalog` operation of the same name, so the API ans
 MCP tools answer. It runs on the standard library's threaded HTTP server, with one database connection per request.
 
     GET  /v1/overview
-    GET  /v1/search?q=&kind=&layer=&limit=&retired=
-    GET  /v1/entries/{key}                       one entry in full
+    GET  /v1/search?q=&kind=&layer=&limit=&retired=&tenant=&copies=    a definition stands for its copies
+    GET  /v1/entries/{key}?tenant=               one entry in full; a definition read for one tenant with tenant=
     GET  /v1/entries/{key}/diff?since=&until=    what changed, each change labelled cosmetic, additive, semantic or breaking
     GET  /v1/entries/{key}/graph?direction=&depth=&projects=&level=   lineage as nodes and every edge, for the explorer
     GET  /v1/entries/{key}/quality?at=           the newest result of each data-quality test, as of a time
@@ -18,7 +18,8 @@ MCP tools answer. It runs on the standard library's threaded HTTP server, with o
     GET  /v1/entries/{key}/lineage?direction=    up, down or both
     GET  /v1/entries/{key}/used-by
     GET  /v1/entries/{key}/documents             the documents that describe it
-    GET  /v1/tables?layer=&system=&retired=       every table, with its columns and users counted (retired ones with retired=1)
+    GET  /v1/entries/{key}/tenants?tenant=&limit= a definition's tenants: coverage, what differs rolled up, schema differences, rows
+    GET  /v1/tables?layer=&system=&retired=&copies=  every table, with its columns and users counted (retired ones with retired=1)
     GET  /v1/privacy?pii_only=&table=             every column's personal-data flag, scrubbing, data category and retention
     GET  /v1/projects                            every project, with its uses and latest model version
     GET  /v1/projects/{name}/uses?upstream=
@@ -47,6 +48,7 @@ Who is asking, and what they may do (see `odcl.users`):
     POST /v1/entries/{key}/created-by            editor: what created a table
     POST /v1/entries/{key}/references            editor: a column's foreign keys
     POST /v1/entries/{key}/instances             editor: a definition table's copies
+    POST /v1/coverage                            importer: which tenants have a definition's table ({rows, definition, replace})
     POST /v1/models/{name}/versions/{version}/relied-on   editor: documents a model version relied on
 
 A caller signs in with an API token (`Authorization: Bearer odcl_...`) or, with single sign-on set up (`odcl.sso`),
