@@ -46,7 +46,8 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl tables`, `odcl projects`, `odcl models`, `odcl runs`, `odcl graph KEY` | The lists and the lineage graph the web page shows |
 | `odcl migrate` | Create or update the catalog's tables |
 | `odcl import --openlineage FILE` | Read OpenLineage events: runs and the lineage they establish |
-| `odcl import --docs PATH... [--repo-url URL] [--commit SHA]` | Read Markdown pages that describe catalog entries |
+| `odcl import --docs PATH... [--repo-url URL] [--commit SHA] [--dry-run]` | Read Markdown pages that describe catalog entries, or say what reading them would change |
+| `odcl import --docs PATH... --install-hook [--branch NAME]` | Write a git hook that imports the pages after each pull |
 | `odcl docs KEY` | Which documents describe this entry? |
 | `odcl serve [--accept-lineage] [--require-sign-in]` | Serve the catalog over HTTP, with a web page to browse it |
 | `odcl mcp [--allow-writes] [--server URL]` | Serve all of this to an assistant |

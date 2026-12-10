@@ -48,14 +48,26 @@ The document's commit and web address come from git when the page is in a checko
 --repo-url. A page imported before and gone now (or that no longer has an odcl block) is retired: a new revision that
 describes nothing, so its links stay as history but are no longer current. Every file of one import is written in
 one transaction.
+
+The catalog holds the pages as they were when someone last imported them. `dry_run` works the whole import out and
+writes none of it, so a pull request to the pages can be checked for keys that match nothing. `install_hook` writes a
+git hook that imports after every pull, on the default branch and only when the pages have no uncommitted changes:
+a page read with changes not yet committed would be kept under the commit before them, and its link would show
+other text. An import says which pages it read in that state (`uncommitted`).
 """
 from __future__ import annotations
 
 import hashlib
 import re
+import shlex
+import shutil
+import subprocess
+import sys
 import unicodedata
 from fnmatch import fnmatchcase
 from pathlib import Path
+
+import psycopg
 
 from .dbt import code_ref, web_url
 from .history import retired_sql
@@ -222,12 +234,40 @@ def read_page(catalog: Catalog, file: Path, named_by: Path, repo_url: str | None
             "digest": hashlib.sha256(content.encode()).hexdigest(), "describes": describes, "joins": joins, "patterns": patterns, "unresolved": unresolved}
 
 
-def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = None, commit: str | None = None) -> dict:
+def _git(where: Path, *argv: str, strip: bool = True) -> str | None:
+    """What a git command answers in a folder, or None when it fails or the folder is not in a checkout."""
+    try:
+        done = subprocess.run(["git", "-C", str(where if where.is_dir() else where.parent), *argv], capture_output=True, text=True)
+    except OSError:
+        return None
+    return (done.stdout.strip() if strip else done.stdout) if done.returncode == 0 else None
+
+
+def uncommitted(paths: list[str]) -> list[str]:
+    """The Markdown files under these paths that git says have changes not yet committed, or are not tracked."""
+    found = set()
+    for given in paths:
+        path = Path(given).expanduser().resolve()
+        root, status = _git(path, "rev-parse", "--show-toplevel"), _git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--", str(path), strip=False)
+        if not root:
+            continue
+        for entry in (status or "").split("\0"):
+            if entry[3:].endswith(".md"):  # XY, a space, then the path from the checkout's root
+                found.add((Path(root).resolve() / entry[3:]).as_posix())
+    return sorted(found)
+
+
+def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = None, commit: str | None = None, dry_run: bool = False) -> dict:
     """Import every Markdown page with an odcl block under `paths` (files or folders), and retire the pages of the
-    same repository and folders that were imported before and are gone. All of it, or none."""
+    same repository and folders that were imported before and are gone. All of it, or none.
+
+    With `dry_run`, all of it is worked out and none of it is kept: the answer is what an import would do now."""
     require(paths, "docs", "Name at least one Markdown file or folder")
     repo_url = web_url(repo_url) or repo_url if repo_url else None
     counts, skipped, unresolved, seen, scopes = {"added": 0, "changed": 0, "unchanged": 0, "retired": 0}, 0, {}, set(), set()
+    pages: dict[str, list[str]] = {"added": [], "changed": [], "retired": []}
+    dirty = set(uncommitted(paths))
+    read_dirty = []
     with catalog.db.transaction():
         for file, named_by in _files(paths):
             page = read_page(catalog, file, named_by, repo_url, commit)
@@ -237,6 +277,10 @@ def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = No
             written = catalog.put("document", page)
             counts[written["change"]] += 1
             seen.add(written["key"])
+            if written["change"] != "unchanged":
+                pages[written["change"]].append(written["key"])
+            if file.resolve().as_posix() in dirty:
+                read_dirty.append(written["key"])
             if page["unresolved"]:
                 unresolved[written["key"]] = page["unresolved"]
             if named_by.is_dir():  # a folder imported: the pages under it that are gone are retired
@@ -253,4 +297,79 @@ def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = No
                                                                            "headings", "url", "commit", "digest", "patterns", "unresolved")},
                                              "describes": [], "retired": True})
                     counts["retired"] += 1
-    return {"documents": counts, "skipped": skipped, "unresolved": unresolved}
+                    pages["retired"].append(body["key"])
+        if dry_run:
+            raise psycopg.Rollback()  # leave the transaction without keeping any of it
+    return {"documents": counts, "pages": pages, "skipped": skipped, "unresolved": unresolved, "uncommitted": read_dirty, "dry_run": bool(dry_run)}
+
+
+HOOK_MARK = "# odcl-docs-hook"
+
+
+def install_hook(paths: list[str], *, branch: str | None = None, repo_url: str | None = None, command: list[str] | None = None) -> dict:
+    """Write a git post-merge hook that imports these folders after every pull, in the background, with a log.
+
+    The hook imports only on `branch` (default: the repository's default branch) and only when the folders have no
+    uncommitted changes. It runs `command` (default: this odcl) with the database it finds in its environment
+    (`$ODCL_DATABASE_URL`): nothing secret is written into the hook. The import itself is a script of ours beside the
+    hook; a post-merge hook someone else wrote is left as it is, and the answer says the line to add to it.
+
+    Both files go in the repository's own hooks folder, never in one git is configured to share between repositories
+    (`core.hooksPath`). Where git runs hooks from such a folder, the answer names it (`shared_hooks`): the hook then
+    runs only if that folder's post-merge runs each repository's own hooks, or has the line."""
+    require(paths, "docs", "Name at least one Markdown file or folder")
+    given = [Path(p).expanduser().resolve() for p in paths]
+    for path, said in zip(given, paths, strict=True):
+        require(path.exists(), "docs", f"{said} does not exist")
+    roots = {_git(path, "rev-parse", "--show-toplevel") for path in given}
+    require(None not in roots, "hook", "The pages are not in a git checkout, so there is nothing to hook")
+    require(len(roots) == 1, "hook", "The pages are in more than one repository: install a hook in each")
+    root = Path(roots.pop() or "").resolve()
+    if not branch:
+        head = _git(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+        require(head, "branch", "git does not say which branch is the default one here: name it with --branch")
+        branch = (head or "").split("/", 1)[-1]
+    require(re.fullmatch(r"[\w./-]+", branch or ""), "branch", "A branch name is letters, digits, _ . / and -")
+    inside = lambda *argv: (lambda said: said if said.is_absolute() else root / said)(Path(_git(root, "rev-parse", *argv) or ".git"))
+    hooks = inside("--git-common-dir") / "hooks"
+    run_from = inside("--git-path", "hooks")  # where git looks for hooks: the same folder, unless core.hooksPath says another
+    shared = None if run_from.resolve() == hooks.resolve() else run_from
+    relative = [path.relative_to(root).as_posix() or "." for path in given]
+    if command is None:
+        odcl = shutil.which(sys.argv[0]) or shutil.which("odcl")
+        command = [str(Path(odcl).resolve())] if odcl and Path(odcl).name.startswith("odcl") else [sys.executable, "-m", "odcl.cli"]
+    run = shlex.join([*command, "import", "--docs", *relative, *(["--repo-url", repo_url] if repo_url else [])])
+    where = " ".join(shlex.quote(p) for p in relative)
+    script, hook = hooks / "odcl-docs-import", hooks / "post-merge"
+    hooks.mkdir(parents=True, exist_ok=True)
+    script.write_text(f"""#!/bin/sh
+{HOOK_MARK}: written by `odcl import --docs --install-hook`, which rewrites it. After a pull, import the pages under
+# {where} into the catalog, in the background. Only on {branch}, and only when they have no uncommitted changes: a page
+# with changes not yet committed would be kept under the commit before them.
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$root" || exit 0
+log=$(git rev-parse --git-path odcl-docs-import.log)
+[ "$(git symbolic-ref --quiet --short HEAD)" = {shlex.quote(branch or "")} ] || exit 0
+now() {{ date -u +%Y-%m-%dT%H:%M:%SZ; }}
+if [ -n "$(git status --porcelain --untracked-files=all -- {where})" ]; then
+  echo "$(now) skipped: uncommitted changes under {where}" >> "$log"
+  exit 0
+fi
+(
+  echo "$(now) importing at $(git rev-parse HEAD)"
+  {run} && echo "$(now) done" || echo "$(now) failed"
+) >> "$log" 2>&1 &
+exit 0
+""", encoding="utf-8")
+    script.chmod(0o755)
+    line = 'odcl_docs="$(git rev-parse --git-common-dir)/hooks/odcl-docs-import"; [ -x "$odcl_docs" ] && "$odcl_docs"'
+    existing = hook.read_text(encoding="utf-8", errors="replace") if hook.exists() else None
+    ours = existing is None or HOOK_MARK in existing
+    if ours:
+        hook.write_text(f"#!/bin/sh\n{HOOK_MARK}: written by `odcl import --docs --install-hook`\n{line}\n", encoding="utf-8")
+        hook.chmod(0o755)
+    calls = ours or "odcl-docs-import" in (existing or "")
+    log = inside("--git-path", "odcl-docs-import.log")
+    return {"hook": hook.as_posix(), "script": script.as_posix(), "installed": calls, "add": None if calls else line, "line": line,
+            "shared_hooks": shared.as_posix() if shared else None, "branch": branch, "paths": relative,
+            "runs": run, "log": log.as_posix()}
