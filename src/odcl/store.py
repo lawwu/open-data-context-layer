@@ -776,7 +776,8 @@ class Catalog:
         found = self._summaries(keys[:limit], users=True)
         traps = self._traps([s["key"] for s in found if s["kind"] in ("table", "column")], tenant)
         found = [{"traps": traps[s["key"]], **s} if traps.get(s["key"]) else s for s in found]  # a result with traps says them first
-        return of_tenants.annotate(self, found, tenant)
+        from .measurements import annotate
+        return annotate(self, of_tenants.annotate(self, found, tenant))
 
     def get(self, name: str, tenant: str | None = None) -> dict:
         """One entry in full: what it says, what it is built from, what is built from it, who uses it, and its history.
@@ -833,6 +834,8 @@ class Catalog:
             out["foreign_keys"], out["referenced_by"] = self._foreign_keys(key)
             from .popularity import read_with, reads
             out["usage"] = {**reads(self, [key])[key], "window_days": 30, "read_with": read_with(self, key, limit=5)}
+            from .measurements import latest
+            out["measured"] = latest(self, [key]).get(key)  # rows, size and freshness: what changes with the data, not the definition
         out["terms"] = self._linked(key, "means", "up")
         if out["kind"] in ("table", "column"):
             from .quality import for_entry
@@ -972,7 +975,17 @@ class Catalog:
             out[key] += [{"on": r["on"], "severity": r["severity"], "says": r["said"], "document": r["document"], "title": r["title"], "section": r["section"],
                           "changed_since": r["changed_since"], "tenants": r["tenants"], "count": r["count"]}
                          for r in of_tenants.rollups([c for c in claims[table] if c["claim"] == "trap" and (key == table or c["on"] in (key, table))])]
-        return {key: sorted(traps, key=lambda t: (SEVERITIES.index(t["severity"] or "medium"), t["on"] != key, "count" in t, t["on"], t["document"],
+        # what the source itself refuses: a table that must be filtered on its partition column. No document says it, the table does
+        tables = self._heads(sorted(set(table_of.values())))
+        for key in keys:
+            row = tables[table_of[key]] if key in table_of else heads[key]
+            where = (row["body"].get("source") or {}).get("bigquery") or {}
+            if where.get("require_partition_filter"):
+                column = (where.get("partitioning") or "").partition(":")[2]
+                out[key].append({"on": row["body"]["key"], "severity": "medium", "document": None, "title": None, "section": None, "changed_since": False,
+                                 "says": f"Queries must filter on the partition column{f' {column}' if column else ''}: BigQuery rejects them otherwise",
+                                 "source": "bigquery"})
+        return {key: sorted(traps, key=lambda t: (SEVERITIES.index(t["severity"] or "medium"), t["on"] != key, "count" in t, t["on"], t["document"] or "",
                                                    t.get("tenant") or "")) for key, traps in out.items()}
 
     def lineage(self, name: str, direction: str = "both") -> dict:
@@ -1148,7 +1161,8 @@ class Catalog:
         used = reads(self, [r["key"] for r in rows])
         out = [{**summary, "columns": r["columns"], "changed": stamp(r["recorded_at"]), "reads": used[r["key"]]["reads"]}
                for r, summary in zip(rows, self._summaries([r["key"] for r in rows], users=True), strict=True)]
-        out = of_tenants.annotate(self, out)
+        from .measurements import annotate
+        out = annotate(self, of_tenants.annotate(self, out))
         return sorted(out, key=lambda t: (-t["reads"], t["key"])) if sort == "reads" else out
 
     def set_terms(self, name: str, terms: list[str]) -> dict:

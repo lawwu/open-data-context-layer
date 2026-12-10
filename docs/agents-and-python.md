@@ -12,6 +12,8 @@ serves `find_data`, `get_entry`, `trace_lineage`, `documents_for`, `joins_for`, 
 
 What an agent should know before it writes SQL comes first. A `find_data` result and `get_entry` open with `traps`: what documents say looks right about the data and is not. `documents_for` lists traps before everything else, and `joins_for` lists the joins that do not work before the ones that were measured to. See [Traps and other typed claims](describing-data.md#traps-and-other-typed-claims) and [Joins with evidence](describing-data.md#joins-with-evidence).
 
+A table in a `find_data` result and in `get_entry` says what was last `measured` of it: its rows, bytes and when its data was last modified, so an agent can tell a large table from a small one and a stale one from a fresh one before it queries. A BigQuery table that must be filtered on its partition column says so among its `traps`.
+
 Where one definition is deployed in many tenants, the agent gets the definition, not thousands of copies. `find_data` returns it once with `tenants`, the number of tenants that have it. `get_entry`, `documents_for` and `joins_for` say what holds for every tenant, and `tenants_for(definition)` says which tenants have it and sums up what differs between them. Each of them takes `tenant` to read the definition for one tenant, with that tenant's facts merged in. See [Copies of one definition](importing.md#copies-of-one-definition).
 
 ```sh

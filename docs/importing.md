@@ -25,6 +25,10 @@ uv run odcl history table my-project.features.shift_inputs --since 7d --patterns
 
 **Schemas.** Each table becomes a table entry and each field a column, nested fields by dotted path (`shift.hours_at_cutoff`). A snapshot records its base table and snapshot time. Row counts and sizes are left out, so importing again changes nothing unless the definition changed.
 
+**Rows, size and freshness.** The same `tables.get` call says how many rows a table holds, how many bytes, when its data was last modified, how many partitions it has and when it expires. These change with the data, not with the definition, so they are kept beside the entry as what was [measured](#what-was-measured-of-a-table) of it: importing a table that grew records the new numbers and is not a new revision.
+
+**A table that must be filtered on its partition column** says so as a trap, first on its page and in every search result, as [traps from documents](describing-data.md#traps-and-other-typed-claims) are: BigQuery rejects a query of it without the filter. Its columns show the trap too. No document says this one; the table does (`source: bigquery`).
+
 **Job history.** `sync bigquery-jobs` reads the query jobs created in one project, the project the jobs ran in, which may differ from where the tables live. Reading other people's jobs needs `bigquery.jobs.listAll` on that project.
 
 - The first sync goes back 7 days (`--backfill`, up to the 180 days BigQuery keeps). Each later sync starts 6 hours before the last finished window ended, or at the oldest job still running, and keeps every job once.
@@ -57,6 +61,32 @@ uv run odcl popular --since 30d            # the most read tables, registered or
 - Search lifts a match on a much-read table, or a column of one, a little: by `1 + 0.1·ln(1 + reads)`, enough to order close matches and not to put a poor match on top.
 - A table's page and `get` have `usage`: its reads, query shapes and last read, and the tables most often read by the same jobs ("often read with"), which is how people find what to join it to.
 - The job history does not keep who ran a query, so neither does this. `GET /v1/popular?since=&limit=`.
+
+### What was measured of a table
+
+```sh
+uv run odcl measurements my-project.features.shift_inputs        # the newest reading, then the ones before it
+uv run odcl import --measurements readings.jsonl --source nightly
+```
+
+```text
+table:my-project.features.shift_inputs  1,204,551 rows · 3.4 GB · modified 2026-12-08
+  2026-12-09  1,204,551 rows · 3.4 GB · modified 2026-12-08  730 partitions  [bigquery]
+  2026-12-02  1,150,003 rows · 3.2 GB · modified 2026-12-01  723 partitions  [bigquery]
+```
+
+- **Where it shows.** `odcl show` and `get_entry` say `measured` on a table (null when nothing was measured). `odcl find`, `find_data` and the tables list say its rows, bytes and when it was last modified on each table that has a reading. A table's page lists them with its other facts, and the tables page has Rows and Size columns.
+- **Unknown is not zero.** Every number is optional. A view has no row count, and a number the source did not give stays absent.
+- **History is how the table changed.** A reading is kept when it differs from the newest one for that table. One that finds the same numbers only moves `checked_at`, so importing every hour does not add a row an hour.
+- **From anything.** `--measurements FILE`, `POST /v1/measurements` (`{"source", "rows": […]}`) and `odcl.measurements.record` take one object per table, as an importer: `table`, and any of `rows`, `bytes`, `modified`, `partitions`, `expires`, `storage` (an object of byte counts) and `observed_at`. A table that is not registered is named in the result (`unresolved`) and the rest is kept.
+- **From Sounding.** A table as `sounding describe` prints it is read as it is (`fqn`, `num_rows`, `num_bytes`, `num_partitions`, `storage`), so a harvest someone already has fills this in without a call to BigQuery:
+
+  ```sh
+  sounding show sales | awk '{print $NF}' | xargs -n1 sounding describe > described.json
+  uv run odcl import --measurements described.json --source sounding
+  ```
+
+  The file is one JSON object after another; a JSON list and JSON Lines are read too. Sounding does not print when it harvested a table, so the reading is dated when it is imported.
 
 ## Importing from PostgreSQL
 
@@ -231,4 +261,12 @@ uv run odcl import --coverage pay_lines.jsonl --definition core.hr.pay_lines --r
 - **Where a row belongs.** `table` is the copy's path; its definition is the one whose pattern matches it, and its tenant what the pattern's `{tenant}` part gives. A row can name either itself (`definition`, `tenant`), and `--definition` names the definition for every row. A row whose definition or tenant cannot be told is reported as `unresolved` and the rest is kept.
 - **What a row holds.** `rows`, `first` and `last` (the dates the data spans), `columns` (names) and `observed_at` are all optional: a row with none of them still says the tenant has the table. A row replaces what was kept for that definition and tenant.
 - **`--replace`** makes the listing everything there is for the definitions it names: tenants it leaves out are removed. Without it, tenants are only added and updated.
+- **From a Sounding harvest.** A table as `sounding describe` prints it is a row as it is: `fqn` is the copy's path, `num_rows` its rows and `columns` its columns, nested ones by dotted path. So the copies a harvest already holds become the listing, with no query and no call to BigQuery:
+
+  ```sh
+  sounding show hr.pay_lines | awk '{print $NF}' | xargs -n1 sounding describe > copies.json
+  uv run odcl import --coverage copies.json
+  ```
+
+  It gives no `first` and `last`: no free call says which dates a table's data spans. `sounding describe` runs once per table, so a few thousand copies take some minutes.
 - **Where the listing comes from.** Any query that lists the copies will do, such as one over each project's `INFORMATION_SCHEMA.TABLES` and `COLUMNS`, or a deployment tool's inventory. odcl reads the file and never queries the tenants' data itself. `POST /v1/coverage` (`{"rows": […], "definition", "replace"}`) and `odcl.tenants.record_coverage` take the same rows, as an importer.
