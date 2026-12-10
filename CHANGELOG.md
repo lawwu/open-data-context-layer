@@ -7,6 +7,8 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+## 0.7.0 (2026-12-10)
+
 Run `odcl migrate` after upgrading (migration 0020).
 
 - Faster with a large catalog. Measured with 10,000 tables, 100,000 columns and 200,000 query jobs:
