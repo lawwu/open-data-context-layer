@@ -7,6 +7,8 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+## 0.4.0 (2026-12-09)
+
 Run `odcl migrate` after upgrading (migration 0016).
 
 - `odcl import --docs` keeps documents in step with a git repository. `--dry-run` works the import out and writes nothing:
