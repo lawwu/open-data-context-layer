@@ -174,6 +174,22 @@ def test_the_table_list_counts_columns_and_users_and_filters_by_layer_and_system
     assert catalog.tables(system="bigquery") == []
 
 
+def test_a_page_of_the_table_list_is_a_slice_of_it_with_the_total_and_the_choices(catalog):
+    catalog.put("project", {"name": "churn-model", "description": "Predict churn"})
+    catalog.use("churn-model", [f"{GOLD}.plan_tier"])
+    everything = catalog.tables()
+    page = catalog.table_page(limit=2, offset=1)
+    assert page["tables"] == everything[1:3] and page["total"] == 5  # columns, users and the rest counted for these two alone
+    assert page["layers"] == sorted({t["layer"] for t in everything}) and page["systems"] == ["duckdb"]
+    bronze = catalog.table_page(layer="bronze", limit=1)
+    assert [t["key"] for t in bronze["tables"]] == ["table:churn.bronze.accounts"] and bronze["total"] == 2
+    assert bronze["layers"] == page["layers"]  # what there is to choose from, whatever was chosen
+    assert catalog.table_page(offset=50) == {"tables": [], "total": 5, "layers": page["layers"], "systems": ["duckdb"]}
+    for bad in ({"limit": 0}, {"limit": 1001}, {"offset": -1}, {"sort": "size"}):
+        with pytest.raises(CatalogError):
+            catalog.table_page(**bad)
+
+
 def test_listed_user_counts_match_what_used_by_finds_for_each_entry(catalog):
     """The lists count users for every row at once; each count must agree with asking `used_by` of that one entry."""
     for name in ("churn-model", "billing-audit", "support-dashboard"):
