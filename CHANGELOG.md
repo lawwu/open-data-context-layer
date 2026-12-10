@@ -7,6 +7,16 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+- Small fixes to the web page:
+  - The command palette no longer writes "null" under an entry with nothing more to say, leaves out "used by 0 projects",
+    and lists a table or column by the end of its name, with where it is after, so long names can be told apart.
+  - Each page has its own browser title, and a page that takes a moment shows that it is loading.
+  - The search box no longer keeps an earlier page's search.
+  - Times read as "3 hours ago" within the last week, with the exact time on hover.
+  - A table's or column's page has a Copy name button, and a table with more than eight columns has a filter over them.
+  - The tables list has its pager above the list as well as below, with a page number to jump to.
+  - The header keeps to one line; on a narrow window the links move to a second row.
+
 ## 0.7.0 (2026-12-10)
 
 Run `odcl migrate` after upgrading (migration 0020).

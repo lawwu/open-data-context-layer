@@ -209,3 +209,18 @@ kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11
 .results p.trap-line, .trap-line { color: var(--ink); margin: 4px 0 0; }
 td details { margin-top: 4px; }
 td details pre { margin-top: 4px; padding: 8px 10px; background: var(--page); border-radius: 8px; font-size: 12.5px; }
+
+/* quick fixes: a header that keeps to one line, a sign that a slow page is loading, and small controls */
+.brand, .top nav a { white-space: nowrap; }
+.top { gap: 16px 24px; }
+.search { flex: 1 1 200px; max-width: 420px; min-width: 0; }
+@media (max-width: 1000px) { .top { flex-wrap: wrap; } .top nav { order: 3; flex-basis: 100%; overflow-x: auto; } }
+body.loading main { opacity: 0.55; transition: opacity 0.15s; }
+body.loading .top::after { content: ""; position: absolute; left: 0; bottom: -1px; height: 2px; width: 30%; background: var(--link); animation: loading 1s ease-in-out infinite; }
+@keyframes loading { from { left: -30%; } to { left: 100%; } }
+@media (prefers-reduced-motion: reduce) { body.loading .top::after { animation: none; width: 100%; opacity: 0.6; } }
+button.copy { padding: 1px 8px; font-size: 12px; color: var(--ink-2); }
+.palette-where { font-size: 12px; }
+.pager input[type="number"] { width: 5em; font: inherit; padding: 3px 6px; border-radius: 8px; border: 1px solid var(--axis); background: var(--surface); color: var(--ink); }
+.controls input[type="search"] { font: inherit; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--axis); background: var(--surface); color: var(--ink); min-width: 240px; }
+tr[hidden] { display: none; }
