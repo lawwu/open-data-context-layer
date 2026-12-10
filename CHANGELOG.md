@@ -7,6 +7,8 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+## 0.7.1 (2026-12-10)
+
 - Small fixes to the web page:
   - The command palette no longer writes "null" under an entry with nothing more to say, leaves out "used by 0 projects",
     and lists a table or column by the end of its name, with where it is after, so long names can be told apart.
