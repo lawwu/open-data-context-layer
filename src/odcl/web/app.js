@@ -66,12 +66,18 @@ const enc = encodeURIComponent;
 const entryHref = (key) => `#/entry/${enc(key)}`;
 const short = (key) => String(key).replace(/^(table|column|project|term|domain):/, "");
 const kindOf = (key) => String(key).split(":", 1)[0];
+const AGO = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+
+// A moment for a reader: how long ago within the last week, the date before that; the exact time on hover.
 function when(iso) {
   if (!iso) return "—";
-  const at = new Date(iso);
-  const sameYear = at.getFullYear() === new Date().getFullYear();
-  return h("span", { class: "nowrap", title: at.toISOString() },
-    at.toLocaleString(undefined, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }), hour: "numeric", minute: "2-digit" }));
+  const at = new Date(iso), now = new Date();
+  const sameYear = at.getFullYear() === now.getFullYear();
+  const exact = at.toLocaleString(undefined, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }), hour: "numeric", minute: "2-digit" });
+  const minutes = Math.round((now - at) / 60000);
+  const text = minutes < 0 || minutes >= 7 * 24 * 60 ? exact : minutes < 1 ? "just now" : minutes < 60 ? AGO.format(-minutes, "minute")
+    : minutes < 24 * 60 ? AGO.format(-Math.round(minutes / 60), "hour") : AGO.format(-Math.round(minutes / 1440), "day");
+  return h("span", { class: "nowrap", title: text === exact ? at.toISOString() : `${exact} (${at.toISOString()})` }, text);
 }
 const plural = (n, word, many = `${word}s`) => `${n.toLocaleString()} ${n === 1 ? word : many}`;
 
@@ -307,6 +313,19 @@ function fmt(value) {
   if (value === null || value === undefined || value === "") return "";
   const text = typeof value === "string" ? value : JSON.stringify(value);
   return text.length > 80 ? h("span", { title: text }, `${text.slice(0, 80)}…`) : text;
+}
+
+// Put children in a node as h() takes them: nested lists flattened, and nothing for null (replaceChildren alone writes "null").
+function fill(node, ...children) {
+  node.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+}
+
+function copyButton(text, label = "Copy name") {
+  const button = h("button", { type: "button", class: "copy", title: text, onclick: async () => {
+    try { await navigator.clipboard.writeText(text); button.textContent = "Copied"; } catch { button.textContent = "Could not copy"; }
+    setTimeout(() => { button.textContent = label; }, 1500);
+  } }, label);
+  return button;
 }
 
 function facts(pairs) {
@@ -652,7 +671,7 @@ async function entryPage(key, params = new URLSearchParams()) {
       h("a", { href: entryHref(entry.key) }, "Read for every tenant")) : null,
     knownTraps(entry),
     h("div", { class: "card", id: "entry-facts" }, facts([
-      ["Key", h("code", {}, entry.key)],
+      ["Key", [h("code", {}, entry.key), entry.kind === "table" || entry.kind === "column" ? [" ", copyButton(short(entry.key))] : null]],
       ["Table", entry.table ? entryLink(entry.table) : null],
       ["Type", entry.dtype], ["Definition", entry.definition ? h("code", {}, entry.definition) : null],
       ["Layer", entry.layer], ["System", entry.system], ["Owner", entry.owner], ["Status", entry.status],
@@ -702,11 +721,23 @@ async function entryPage(key, params = new URLSearchParams()) {
     }
     parts.push(h("h2", {}, ["Lineage ", h("a", { class: "aside", href: `#/lineage/${enc(entry.key)}` }, "Explore →")]), lineageGraph(lineage), lineageLists(lineage));
     if (entry.kind === "table") {
-      parts.push(h("h2", {}, `Columns (${entry.columns.length})`),
-        table(["Column", "Type", "Description"], entry.columns.map((c) => [[entryLink(c.key, c.title.split(".").pop()),
+      const columns = table(["Column", "Type", "Description"], entry.columns.map((c) => [[entryLink(c.key, c.title.split(".").pop()),
           (entry.traps || []).some((t) => t.on === c.key) ? [" ", h("span", { class: "status warning", title: "A document records a trap about this column" }, "△ trap")] : null],
           c.dtype || "", c.description || ""]),
-          "No columns are registered."));
+          "No columns are registered.");
+      const none = h("p", { class: "muted", hidden: true }, "No column matches.");
+      const narrow = (e) => {  // by name, type or description
+        const words = e.target.value.toLowerCase().split(/\s+/).filter(Boolean);
+        let shown = 0;
+        for (const row of columns.querySelectorAll("tbody tr")) {
+          row.hidden = !words.every((w) => row.textContent.toLowerCase().includes(w));
+          shown += row.hidden ? 0 : 1;
+        }
+        none.hidden = shown > 0;
+      };
+      parts.push(h("h2", {}, `Columns (${entry.columns.length})`),
+        entry.columns.length > 8 ? h("div", { class: "controls" }, h("input", { type: "search", placeholder: "Filter columns…", "aria-label": "Filter columns by name, type or description", oninput: narrow })) : null,
+        columns, none);
       const proposals = (await api(`/v1/privacy/proposals?table=${enc(entry.key)}&min_confidence=medium`).catch(() => ({}))).proposals || [];
       if (proposals.length) {
         parts.push(h("details", {}, h("summary", { class: "muted" }, `${plural(proposals.length, "column")} may hold personal data and say nothing about it yet`),
@@ -1054,16 +1085,18 @@ async function tablesPage(params) {
   };
   const go = (next) => { location.hash = href(next); };
   const first = (page - 1) * PAGE + 1;
+  const jump = (e) => { const n = parseInt(e.target.value, 10); if (n >= 1 && n <= pages && n !== page) go({ page: String(n) }); else e.target.value = page; };
   const pager = () => found.total > PAGE ? h("div", { class: "controls pager" },
     page > 1 ? h("a", { href: href({ page: String(page - 1) }) }, "← Previous") : h("span", { class: "muted" }, "← Previous"),
-    h("span", { class: "muted" }, shown.length ? `${first.toLocaleString()}–${(first + shown.length - 1).toLocaleString()} of ${found.total.toLocaleString()}` : `Page ${page} of ${pages}`),
-    page < pages ? h("a", { href: href({ page: String(page + 1) }) }, "Next →") : h("span", { class: "muted" }, "Next →")) : null;
+    h("label", { class: "muted" }, "Page ", h("input", { type: "number", min: 1, max: pages, value: page, "aria-label": "Page", onchange: jump }), ` of ${pages.toLocaleString()}`),
+    page < pages ? h("a", { href: href({ page: String(page + 1) }) }, "Next →") : h("span", { class: "muted" }, "Next →"),
+    shown.length ? h("span", { class: "muted" }, `${first.toLocaleString()}–${(first + shown.length - 1).toLocaleString()} of ${found.total.toLocaleString()}`) : null) : null;
   render(h("h1", {}, "Tables"),
     h("p", { class: "sub" }, "Every table the importers and people have registered. A definition stands for its copies in each tenant. Find a table or a column by searching."),
     h("div", { class: "controls" }, select("Layer", layer, choices(found.layers), (v) => go({ layer: v })),
       select("System", system, choices(found.systems), (v) => go({ system: v })),
       select("Order", sort, [["", "by name"], ["reads", "most read first"]], (v) => go({ sort: v })), h("span", { class: "muted" }, plural(found.total, "table"))),
-    shown.length ? [h("table", {},
+    shown.length ? [pager(), h("table", {},
       h("thead", {}, h("tr", {}, ["Table", "Layer", "System", "Columns", "Rows", "Size", "Used by", "Reads (30d)", "Changed"].map((x, i) => h("th", { scope: "col", class: i >= 3 && i <= 7 ? "num" : null }, x)))),
       h("tbody", {}, shown.map((t) => h("tr", {},
         h("td", {}, entryLink(t.key, t.title), standsNote(t), t.description ? h("div", { class: "muted" }, t.description.length > 140 ? `${t.description.slice(0, 140)}…` : t.description) : null),
@@ -1268,7 +1301,12 @@ const palette = (() => {
     return m ? { kind: PREFIX[m[1].toLowerCase()], q: m[2].trim() } : { q: text.trim() };
   }
 
-  const entryItem = (r, group) => ({ group, kind: r.kind, text: r.kind === "document" || r.kind === "term" || r.kind === "domain" ? r.title : short(r.key),
+  // A table or column is told from its neighbours by the end of its name, so that comes first and where it is after.
+  const named = (r) => {
+    const parts = short(r.key).split("."), own = r.kind === "column" ? 2 : 1;
+    return r.kind !== "table" && r.kind !== "column" || parts.length <= own ? {} : { text: parts.slice(-own).join("."), where: parts.slice(0, -own).join("."), full: short(r.key) };
+  };
+  const entryItem = (r, group) => ({ group, kind: r.kind, text: r.kind === "document" || r.kind === "term" || r.kind === "domain" ? r.title : short(r.key), ...named(r),
     mono: r.kind === "table" || r.kind === "column", note: r.retired ? "retired" : r.layer || "", run: () => go(entryHref(r.key)), detail: () => entryPane(r) });
   const commandItem = (op) => ({ group: "Commands", text: sentence(op.help.replace(/ \((admin|importer|editor)\)$/, "")), note: op.role, run: () => openForm(op),
     detail: () => pane.replaceChildren(h("p", { class: "palette-title" }, sentence(op.help)),
@@ -1308,7 +1346,7 @@ const palette = (() => {
       list.append(h("div", { id: `palette-o-${n}`, role: "option", class: "palette-option", "aria-selected": n === selected ? "true" : "false",
         onmousemove: () => { if (selected !== n) select(n); }, onclick: () => item.run() },
         item.kind ? h("span", { class: `kind ${item.kind}`, title: item.kind }) : h("span", { class: "palette-mark muted", "aria-hidden": "true" }, item.group === "Commands" ? "›" : "→"),
-        h("span", { class: `palette-text${item.mono ? " mono" : ""}` }, item.text), item.note ? h("span", { class: "muted palette-note" }, item.note) : null));
+        h("span", { class: `palette-text${item.mono ? " mono" : ""}`, title: item.full }, item.text, item.where ? h("span", { class: "muted palette-where" }, ` ${item.where}`) : null), item.note ? h("span", { class: "muted palette-note" }, item.note) : null));
     });
     if (!items.length) { list.append(h("p", { class: "muted palette-empty" }, empty)); pane.replaceChildren(); input.removeAttribute("aria-activedescendant"); return; }
     select(selected, false);
@@ -1357,7 +1395,7 @@ const palette = (() => {
     } }, "Copy name");
     const facts = h("p", { class: "muted palette-facts" });
     const console_ = h("span", {});
-    pane.replaceChildren(
+    fill(pane,
       h("div", {}, kindBadge(r.kind), r.retired ? [" ", retiredBadge()] : null),
       h("p", { class: `palette-title${lineage ? " mono" : ""}` }, lineage ? short(r.key) : r.title),
       (r.traps || []).slice(0, 3).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t))),
@@ -1372,7 +1410,7 @@ const palette = (() => {
     loaded.then((e) => {
       if (!e || !still()) return;
       if (!r.description && e.description) facts.before(h("p", { class: "palette-description" }, e.description));
-      const said = [e.layer, e.dtype, e.owner ? `owner ${e.owner}` : null, lineage ? `used by ${plural(e.used_by.length, "project")}` : null,
+      const said = [e.layer, e.dtype, e.owner ? `owner ${e.owner}` : null, lineage && e.used_by.length ? `used by ${plural(e.used_by.length, "project")}` : null,
                     e.kind === "project" ? `uses ${plural(e.uses.length, "entry", "entries")}` : null].filter(Boolean);
       facts.replaceChildren(said.join(" · "), said.length ? " · " : "", "revised ", when(e.at));
       const url = e.system === "bigquery" && e.kind === "table" ? gcp.table(e.key) : null;
@@ -1469,6 +1507,8 @@ const palette = (() => {
 })();
 
 // ---- routing --------------------------------------------------------------------------------------------------
+const SITE = document.title;
+
 async function route() {
   const [path, query] = (location.hash.slice(1) || "/").split("?");
   const params = new URLSearchParams(query || "");
@@ -1493,14 +1533,21 @@ async function route() {
     else link.removeAttribute("aria-current");
   }
   const page = pages[parts[0] || ""];
+  const box = document.getElementById("q");
+  if (parts[0] !== "search" && document.activeElement !== box) box.value = "";  // what an earlier page searched for is not this page's
   main.setAttribute("aria-busy", "true");
+  const slow = setTimeout(() => document.body.classList.add("loading"), 150);  // only a page that takes a moment says it is loading
   try {
     if (!page) throw Object.assign(new Error(`There is no page at ${path}`), { status: 404 });
     await page();
   } catch (error) {
     render(failure(error));
   } finally {
+    clearTimeout(slow);
+    document.body.classList.remove("loading");
     main.removeAttribute("aria-busy");
+    const heading = main.querySelector("h1");
+    document.title = heading ? `${heading.textContent} · ${SITE}` : SITE;
   }
 }
 
