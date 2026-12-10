@@ -64,8 +64,29 @@ uv run odcl docs warehouse.sales.orders.status_code
 - **What is not found.** A key or pattern that matches nothing, or a section the page has no heading for, is not an error. It is reported by the import and on the page.
 - **Retirement.** A page imported before and now gone from the folder, or that no longer has an `odcl:` block, is retired: a new revision that describes nothing. Its links stay in its history, not as current. Importing one file never retires the others.
 - **One transaction.** Every file of one import is written together.
+- **Staying current.** See [Keeping documents in step with a repository](#keeping-documents-in-step-with-a-repository).
 
 The web page has a page for each document, with its links grouped by section and its text shown as text; nothing in a page runs. Every entry has a "Documented in" panel, and search finds documents. The MCP server has a `documents_for` tool, and `find_data` returns documents. `Catalog.put("document", …)` and `odcl.docs.import_docs` are the Python interface.
+
+### Keeping documents in step with a repository
+
+An import is a snapshot: the catalog holds the pages as they were when someone last imported them. The client reads the folder and imports it; the server never reads git, so it needs no git credentials. Three things keep the snapshot current.
+
+```sh
+uv run odcl import --docs docs/kb --dry-run                       # in a pull request: what would change, and what does not resolve
+uv run odcl import --docs docs/kb --repo-url https://github.com/OWNER/REPO --commit "$GITHUB_SHA"   # in CI, on each merge to the default branch
+uv run odcl import --docs docs/kb --install-hook                  # or on a laptop: import after each pull
+```
+
+- **`--dry-run`** works the whole import out and writes nothing. It lists the pages it would add, change and retire, and every key, pattern, section and join that would not resolve. It exits 1 when something does not resolve, so a pull request to the pages can fail on a page that names a table or column the catalog does not have. It needs the same access as the import, since it reads the catalog the pages are checked against.
+- **`--install-hook`** writes a git `post-merge` hook into the repository and imports nothing itself. After each `git pull` that merges or fast-forwards, the hook runs the same import in the background and appends to `.git/odcl-docs-import.log`. It is for teams whose CI cannot reach the catalog.
+  - **Only the default branch.** The hook does nothing on any other branch, so draft pages on a feature branch stay out of a shared catalog. `--branch NAME` names another branch; it is needed when git does not know the default one (`origin/HEAD` is not set).
+  - **Only committed pages.** The hook skips the import, and says so in the log, when the folder has uncommitted or untracked changes. A page read with changes not yet committed would be kept under the commit before them, so its link would show other text.
+  - **Nothing secret in the hook.** It runs this `odcl` with the database it finds in the environment of the shell that pulls (`$ODCL_DATABASE_URL`, and `$ODCL_USER` or `$ODCL_TOKEN`). `--repo-url` is written into it when given.
+  - **Someone else's hook is left alone.** If the repository already has a `post-merge` hook that odcl did not write, the import goes in a script beside it and the command prints the one line to add. Running `--install-hook` again rewrites odcl's own files.
+  - **A shared hooks folder is never written to.** Where `core.hooksPath` points git at a folder other repositories share, the hook goes in the repository's own `.git/hooks` and the command says what the shared `post-merge` must do for it to run.
+  - **A pull that rebases** does not run `post-merge`. With `pull.rebase` set, import in CI or by hand.
+- **A plain import says what it read uncommitted.** `odcl import --docs` names each page it read with uncommitted changes, since its commit and link are of the page before them. It still imports them.
 
 ### Traps and other typed claims
 
