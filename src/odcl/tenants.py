@@ -81,27 +81,61 @@ def _compiled(pattern: str) -> re.Pattern:
     return re.compile(out + r"\Z", re.S)
 
 
-def excluded(path: str, patterns) -> bool:
-    """Whether one of a definition's exclusions (`!pattern`) names this table path."""
-    return any(p.startswith("!") and fnmatchcase(path, p[1:]) for p in patterns)
+class Patterns:
+    """A definition's patterns over table paths, as it keeps them: globs, one of which may name the tenant's part
+    (`t-{tenant}.hr.pay_lines`), and exclusions, written with a leading `!`, that keep out what the globs match and
+    is no tenant's copy. This is the one place that knows that spelling.
+
+    `names` is every name of a tenant and its key (`aliases`): given it, `match` answers the tenant's key, whichever
+    of its names the path says. Without it, the name as the path says it."""
+
+    def __init__(self, said=(), names: dict[str, str] | None = None):
+        self.said = list(said or ())
+        self.globs = [p for p in self.said if not p.startswith("!")]
+        self.exclusions = [p[1:] for p in self.said if p.startswith("!")]
+        self.names = names or {}
+
+    @staticmethod
+    def spell(globs=(), exclude=()) -> list[str]:
+        """Patterns as a definition keeps them, from globs and what to exclude from them."""
+        return sorted({str(g).strip().lower() for g in globs or ()} | {"!" + str(e).strip().lower().removeprefix("!") for e in exclude or ()})
+
+    def excluded(self, path: str) -> bool:
+        return any(fnmatchcase(path, e) for e in self.exclusions)
+
+    def _fits(self, path: str) -> tuple[bool, str | None]:
+        matched = False
+        for glob in self.globs:
+            if TENANT in glob:
+                found = _compiled(glob).match(path)
+                if found:
+                    return True, self.names.get(found["tenant"], found["tenant"])
+            elif fnmatchcase(path, glob):
+                matched = True
+        return matched, None
+
+    def match(self, path: str) -> tuple[bool, str | None]:
+        """Whether a table path is a copy, and its tenant: what the first glob that names one gives it."""
+        return (False, None) if self.excluded(path) else self._fits(path)
+
+    def across(self, paths) -> list[str]:
+        """The paths that fit a glob and are excluded: tables across tenants, such as a pooled one."""
+        return sorted(p for p in paths if self.exclusions and self.excluded(p) and self._fits(p)[0])
 
 
 def match(path: str, patterns) -> tuple[bool, str | None]:
-    """Whether a table path is a copy by any of a definition's patterns, and the tenant the first pattern that names
-    one gives it, as the path says it (see `aliases`). A path an exclusion names is no copy."""
-    matched = False
-    if excluded(path, patterns):
-        return False, None
-    for pattern in patterns:
-        if pattern.startswith("!"):
-            continue
-        if TENANT in pattern:
-            found = _compiled(pattern).match(path)
-            if found:
-                return True, found["tenant"]
-        elif fnmatchcase(path, pattern):
-            matched = True
-    return matched, None
+    """Whether a table path is a copy by a definition's patterns, and the tenant's name as the path says it."""
+    return Patterns(patterns).match(path)
+
+
+def claims(catalog: Catalog):
+    """A reader of the claims a `describes` link keeps. A page keeps the name it wrote for a tenant, so every read of
+    claims goes through this: each claim comes back with its `tenant` as the tenant's key (None when it names none)."""
+    names = aliases(catalog)
+
+    def read(kept) -> list[dict]:
+        return [{**c, "tenant": names.get(c.get("tenant"), c.get("tenant"))} for c in kept or ()]
+    return read
 
 
 # ---- a tenant's other names ---------------------------------------------------------------------------------------
@@ -147,8 +181,8 @@ def _unchained(catalog: Catalog) -> None:
     """Refuse names that lead to a name: every name is of a tenant's key."""
     chained = catalog.db.execute("""SELECT a.alias, a.tenant, t.tenant AS of FROM tenant_aliases a JOIN tenant_aliases t ON t.alias = a.tenant
                                     WHERE t.tenant <> a.tenant ORDER BY a.alias LIMIT 1""").fetchone()
-    require(not chained, "tenant", f"{chained['tenant']} is another name of {chained['of']}, so {chained['alias']} cannot be a name of it: "
-                                   f"name {chained['of']}" if chained else "")
+    if chained:
+        raise CatalogError("tenant", f"{chained['tenant']} is another name of {chained['of']}, so {chained['alias']} cannot be a name of it: name {chained['of']}")
 
 
 def alias(catalog: Catalog, tenant: str, names=()) -> dict:
@@ -163,8 +197,10 @@ def alias(catalog: Catalog, tenant: str, names=()) -> dict:
     with catalog.db.transaction():
         catalog._lock("tenant_aliases")
         known = aliases(catalog)
-        require(known.get(key, key) == key, "tenant", f"{key} is another name of {known.get(key)}: name {known.get(key)}")
-        taken = [f"{a} (of {known[a]})" for a in others if known.get(a, key) not in (key, a)]
+        owner = known.get(key, key)
+        require(owner == key, "tenant", f"{key} is another name of {owner}: name {owner}")
+        # a name that is its own key may still become this tenant's; one that is another tenant's may not
+        taken = [f"{a} (of {known[a]})" for a in others if a in known and known[a] not in (key, a)]
         require(not taken, "aliases", f"Already another tenant's name: {', '.join(taken)}. Take it back first with `odcl tenants unalias`")
         for a in (key, *others):
             catalog.db.execute("""INSERT INTO tenant_aliases (alias, tenant, recorded_by) VALUES (%s, %s, %s)
@@ -389,7 +425,7 @@ def tenant_claims(catalog: Catalog, definitions: list[str]) -> dict[str, list[di
     copies = {r["target_key"]: (r["source_key"], r["tenant"]) for r in catalog.db.execute(
         "SELECT source_key, target_key, tenant FROM current_links WHERE relation = 'instance_of' AND source_key = ANY(%s) AND tenant IS NOT NULL "
         "ORDER BY source_key DESC", (definitions,))}
-    tables, canon = [*definitions, *copies], aliases(catalog)
+    tables, read = [*definitions, *copies], claims(catalog)
     for r in catalog.db.execute("""
             SELECT l.source_key, l.target_key, l.claims, l.target_revision <> l.target_head AS changed, d.body ->> 'title' AS title,
                    t.kind, tr.body ->> 'table' AS tbl, tr.body ->> 'name' AS name
@@ -403,10 +439,10 @@ def tenant_claims(catalog: Catalog, definitions: list[str]) -> dict[str, list[di
         if definition not in out:
             continue
         on = f"column:{definition[6:]}.{r['name']}" if r["kind"] == "column" else definition
-        out[definition] += [{"on": on, "said_of": r["target_key"], "tenant": canon.get(c.get("tenant"), c.get("tenant")) or implied, "claim": c["kind"], "severity": c["severity"],
+        out[definition] += [{"on": on, "said_of": r["target_key"], "tenant": c["tenant"] or implied, "claim": c["kind"], "severity": c["severity"],
                              "says": c["says"], "section": c["section"], "document": r["source_key"], "title": r["title"], "changed_since": r["changed"],
                              **{f: c[f] for f in ("value", "unit", "measure") if c.get(f) is not None}}
-                            for c in r["claims"] if c["kind"] and (c.get("tenant") or implied)]
+                            for c in read(r["claims"]) if c["kind"] and (c["tenant"] or implied)]
     return out
 
 
@@ -567,10 +603,8 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
     for row in found.values():
         row["unresolved"] = bool(keys and row["tenant"] and row["tenant"] not in keys)
     unresolved = sorted(r["tenant"] for r in found.values() if r["unresolved"])
-    patterns = body.get("instances") or []
-    across = sorted(r["key"] for r in catalog.db.execute("SELECT key FROM entries WHERE kind = 'table' AND key <> %s", (table,))
-                    if excluded(r["key"][6:], patterns) and match(r["key"][6:], [p for p in patterns if not p.startswith("!")])[0]
-                    ) if any(p.startswith("!") for p in patterns) else []
+    patterns = Patterns(body.get("instances"))
+    across = [f"table:{p}" for p in patterns.across(k[6:] for k in catalog.history.keys(("table",)) if k != table)] if patterns.exclusions else []
     rolled = rollups(claims) + join_rollups(joins)
     firsts, lasts = [r["first_date"] for r in listed.values() if r["first_date"]], [r["last_date"] for r in listed.values() if r["last_date"]]
     counted = [r["row_count"] for r in listed.values() if r["row_count"] is not None]
@@ -582,7 +616,7 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
         spans = (f"; data from {_month(min(firsts))}" + (f" to {_month(max(lasts))}" if lasts else "")) if coverage and coverage["first"] else ""
         rolled.append({"claim": "coverage", "on": table, "count": len(having), "tenants": having[:SHOWN],
                        "says": f"in {len(having):,} tenant{'' if len(having) == 1 else 's'}" + spans, "said": None})
-    out = {"key": key, "kind": "column" if key != table else "table", "title": key.split(":", 1)[1], "definition": table, "patterns": patterns,
+    out = {"key": key, "kind": "column" if key != table else "table", "title": key.split(":", 1)[1], "definition": table, "patterns": patterns.said,
            **({"template": True} if body.get("template") else {}),
            "tenants": len(having), "registered": len(copies), "coverage": coverage, "rollups": rolled, "schema": {"compared": compared, "differences": schema},
            "unresolved": unresolved, "across_tenants": across}
@@ -642,9 +676,10 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
     from .joins import _day
     catalog.allow("importer")
     require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows), "coverage", "A coverage listing is a list of objects, one per copy")
-    patterns = {r["body"]["key"]: r["body"]["instances"] for r in catalog.db.execute(
+    names = aliases(catalog)
+    patterns = {r["body"]["key"]: Patterns(r["body"]["instances"], names) for r in catalog.db.execute(
         "SELECT r.body FROM revisions r JOIN entries e ON e.key = r.entry_key AND e.head_revision = r.id WHERE r.body ? 'instances'")}
-    wanted, unresolved, canon = {}, [], aliases(catalog)
+    wanted, unresolved = {}, []
     for n, r in enumerate(rows, 1):
         where = f"row {n}"
         path = str(r.get("table") or r.get("path") or r.get("fqn") or "").strip().lower().removeprefix("table:") or None
@@ -656,11 +691,11 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
             except CatalogError:
                 unresolved.append(f"{definition_named} (not a registered table)")
                 continue
-            tenant = tenant or (match(path, patterns.get(key, ()))[1] if path else None)
+            tenant = tenant or (patterns[key].match(path)[1] if path and key in patterns else None)
         else:
             require(path, "coverage", f"{where}: name the copy's table, or its definition and tenant")
             assert path is not None
-            matching = [(k, match(path, p)[1]) for k, p in sorted(patterns.items()) if match(path, p)[0] and k != f"table:{path}"]
+            matching = [(k, p.match(path)[1]) for k, p in sorted(patterns.items()) if p.match(path)[0] and k != f"table:{path}"]
             if len(matching) != 1:
                 unresolved.append(f"{path} ({'no definition names it as a copy' if not matching else 'a copy of ' + ' and '.join(k[6:] for k, _ in matching)})")
                 continue
@@ -668,7 +703,7 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
         if not tenant:
             unresolved.append(f"{path or definition_named} (no tenant: give one, or a {TENANT} part in the definition's pattern)")
             continue
-        tenant = canon.get(tenant, tenant)
+        tenant = names.get(tenant, tenant)
         count = r["rows"] if r.get("rows") is not None else r.get("num_rows")
         require(count is None or (isinstance(count, int) and not isinstance(count, bool) and count >= 0), "coverage", f"{where}: rows is a count")
         first, last = _day(r.get("first")), _day(r.get("last"))

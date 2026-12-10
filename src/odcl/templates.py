@@ -17,7 +17,8 @@ copies and kept on it (`sync`):
 - its lineage is its copies' lineage, each parent read as its definition: `features.bronze_pay_lines` is built from
   `core.hr.pay_lines`, not from each tenant's copy of it.
 
-An import keeps the templates it touched in step (`refresh`). `detect` finds templates in what a Dataform or dbt
+An import keeps the templates it touched in step (`follow`), and `settle` is the one place that knows in what
+order templates are read. `detect` finds templates in what a Dataform or dbt
 import read, by the tenants the catalog knows by key.
 """
 from __future__ import annotations
@@ -25,7 +26,7 @@ from __future__ import annotations
 import re
 
 from .store import PATH, Catalog, CatalogError, require
-from .tenants import TENANT, _compiled, places
+from .tenants import TENANT, Patterns, _compiled, places
 
 WORDS = 4  # how many words of a table's name a tenant's name may span: acme, acme_prod, acme-prod-4821
 SEPARATOR = re.compile(r"([._\-])")
@@ -38,31 +39,26 @@ def _copies(body: dict) -> list[dict]:
 def define(catalog: Catalog, name: str, patterns=None, exclude=None) -> dict:
     """Register a template definition, or say its patterns again. `patterns` are globs over table paths with the
     tenant's part named, `features.bronze_{tenant}_pay_lines`; `exclude` keeps out what they match and is no tenant's
-    copy. With neither, the template keeps its patterns and is read from its copies again."""
+    copy. With no patterns, the template keeps the ones it has and is read from its copies again."""
     catalog.allow("editor")
     path = str(name or "").strip().lower().removeprefix("table:")
     require(PATH.match(path), "path", "Name the definition as a table path, like features.bronze_pay_lines")
-    key, said = f"table:{path}", [str(p).strip().lower() for p in patterns or []]
+    key = f"table:{path}"
     with catalog.db.transaction():
         catalog._lock(key)
         head = catalog._head(key)
-        prior = head["body"] if head else None
-        require(not prior or prior.get("template") or prior.get("retired"), "template",
+        prior = head["body"] if head else {}
+        require(not head or prior.get("template") or prior.get("retired"), "template",
                 f"{key} is a registered table: say which tables are its copies with `odcl instances {path} PATTERN...`")
-        kept = (prior or {}).get("instances") or []
-        instances = said or [p for p in kept if not p.startswith("!")]
-        require(instances, "patterns", "Say where the copies are, with the tenant's part named: 'features.bronze_{tenant}_pay_lines'")
-        instances += sorted({f"!{str(e).strip().lower().removeprefix('!')}" for e in exclude or []} | ({p for p in kept if p.startswith("!")} if not said else set()))
-        written = catalog.put("table", {"path": path, "template": True, "instances": instances, "retired": False}, merge=True)
-        read = sync(catalog, key)
-        after = catalog._required_head(key)
-        copies = [link["to"] for link in _copies(after["body"])]
-        for r in catalog.db.execute("""SELECT DISTINCT l.source_key FROM current_links l JOIN entries e ON e.key = l.source_key
-                                       JOIN revisions r ON r.id = e.head_revision AND r.body ? 'template'
-                                       WHERE l.relation = 'derived_from' AND l.target_key = ANY(%s) AND l.source_key <> %s ORDER BY 1""", (copies, key)).fetchall():
-            sync(catalog, r["source_key"])  # a template built from these copies is built from this template now
-    change = written["change"] if written["change"] != "unchanged" else "changed" if read["changed"] else "unchanged"
-    return {**catalog._view(after), "change": change, "columns": read["columns"], "derived_from": read["derived_from"]}
+        kept = Patterns(prior.get("instances"))
+        said = Patterns(Patterns.spell(patterns, exclude) if patterns else Patterns.spell(kept.globs, [*kept.exclusions, *(exclude or [])]))
+        require(said.globs, "patterns", "Say where the copies are, with the tenant's part named: 'features.bronze_{tenant}_pay_lines'")
+        written = catalog.put("table", {"path": path, "template": True, "instances": said.said, "retired": False}, merge=True)
+        read = settle(catalog, [key])[key]
+        after = catalog._view(catalog._required_head(key))
+    if written["change"] == "unchanged" and read["changed"]:
+        written = {**written, "change": "changed"}
+    return {**after, "change": written["change"], "columns": read["columns"], "derived_from": read["derived_from"]}
 
 
 def sync(catalog: Catalog, key: str) -> dict:
@@ -101,9 +97,9 @@ def sync(catalog: Catalog, key: str) -> dict:
     mine = {r["body"]["name"]: r["body"] for r in catalog.history.columns(key)}
     for name in shared:
         said = [columns[name] for columns in registered.values() if name in columns]
-        described = next((b["description"] for b in said if b.get("description")), None)
-        payload = {"table": key, "name": name, "dtype": next((b["dtype"] for b in said if b.get("dtype")), None), "derived_from": parents(said),
-                   "description": described if not (mine.get(name) or {}).get("description") else None, "retired": False}
+        payload = {"table": key, "name": name, "dtype": next((b["dtype"] for b in said if b.get("dtype")), None), "derived_from": parents(said), "retired": False}
+        if not mine.get(name, {}).get("description"):  # what a person wrote of the template's column stays
+            payload["description"] = next((b["description"] for b in said if b.get("description")), None)
         changed += catalog.put("column", payload, merge=True)["change"] != "unchanged"
     if have:
         for name, column in mine.items():
@@ -113,21 +109,43 @@ def sync(catalog: Catalog, key: str) -> dict:
     return {"columns": shared, "derived_from": built_from, "changed": changed}
 
 
-def refresh(catalog: Catalog, touched: set[str]) -> list[str]:
-    """After an import, read again each template with a copy the import wrote, or a column of one. Twice, since a
-    template's lineage names the columns of the templates before it."""
+def settle(catalog: Catalog, keys) -> dict[str, dict]:
+    """Read these templates from their copies again, and with them every template built from their copies, until
+    nothing changes. Order is not the caller's to know: a template's lineage names the columns of the templates
+    before it, which may be read after it, so each is read again until it stands. Answers what each of `keys` says
+    now (see `sync`), with `changed` counted over every reading."""
+    keys = list(dict.fromkeys(keys))
+    if not keys:
+        return {}
+    copies = [link["to"] for r in catalog._heads(keys).values() for link in _copies(r["body"])]
+    after = [r["source_key"] for r in catalog.db.execute("""
+        SELECT DISTINCT l.source_key FROM current_links l JOIN entries e ON e.key = l.source_key
+        JOIN revisions r ON r.id = e.head_revision AND r.body ? 'template'
+        WHERE l.relation = 'derived_from' AND l.target_key = ANY(%s) AND NOT l.source_key = ANY(%s) ORDER BY 1""", (copies, keys)).fetchall()]
+    out: dict[str, dict] = {}
+    for _ in range(len(keys) + len(after) + 1):  # each pass settles at least one more layer
+        changed = 0
+        for key in (*keys, *after):
+            read = sync(catalog, key)
+            changed += read["changed"]
+            out[key] = {**read, "changed": read["changed"] + out.get(key, {}).get("changed", 0)}
+        if not changed:
+            break
+    return {key: out[key] for key in keys}
+
+
+def follow(catalog: Catalog, touched: set[str]) -> list[str]:
+    """After an import, settle each template with a copy the import wrote, or a column of one."""
     if not touched:
         return []
     found = []
     for r in catalog.db.execute("""SELECT r.body FROM revisions r JOIN entries e ON e.key = r.entry_key AND e.head_revision = r.id
                                    WHERE r.body ? 'template' AND NOT COALESCE((r.body ->> 'retired')::boolean, false) ORDER BY r.entry_key""").fetchall():
         copies = {link["to"] for link in _copies(r["body"])}
-        prefixes = tuple(f"column:{c[6:]}." for c in copies)
-        if copies & touched or (prefixes and any(k.startswith(prefixes) for k in touched)):
+        columns = tuple(f"column:{c[6:]}." for c in copies)
+        if copies & touched or (columns and any(k.startswith(columns) for k in touched)):
             found.append(r["body"]["key"])
-    for _ in range(2 if found else 0):
-        for key in found:
-            sync(catalog, key)
+    settle(catalog, found)
     return found
 
 
@@ -145,6 +163,21 @@ def _name(pattern: str) -> str:
     if after[:1] in ("_", "-") or (after[:1] == "." and before[-1:] in ("", ".")):
         return before + after[1:]
     return before + after
+
+
+def _alike(members: dict[str, dict], names: dict[str, list[str]]) -> bool:
+    """Whether tables that differ only by tenant come from one template: one file defines them all, or their queries
+    are the same once each tenant's names are taken out. With neither told of any of them, the names decide."""
+    files = {item.get("file") for item in members.values()}
+    queries = set()
+    for tenant, item in members.items():
+        longest_first = sorted(names[tenant], key=len, reverse=True)
+        queries.add(_modulo(item["sql"], longest_first) if item.get("sql") else None)
+    if files == {None} and queries == {None}:
+        return True
+    one_file = len(files) == 1 and None not in files
+    one_query = len(queries) == 1 and None not in queries
+    return one_file or one_query
 
 
 def detect(items: list[dict], canon: dict[str, str]) -> list[dict]:
@@ -174,15 +207,13 @@ def detect(items: list[dict], canon: dict[str, str]) -> list[dict]:
         definition = _name(pattern)
         if len(members) < 2 or not PATH.match(definition) or definition in paths:
             continue
-        files = {item.get("file") for item in members.values()}
-        queries = {_modulo(item["sql"], sorted(names[tenant], key=len, reverse=True)) if item.get("sql") else None for tenant, item in members.items()}
-        told = files != {None} or queries != {None}  # with nothing to go by but the names, the names decide
-        if told and not ((len(files) == 1 and None not in files) or (len(queries) == 1 and None not in queries)):
+        if not _alike(members, names):
             continue
-        taken |= {item["path"] for item in members.values()}
+        copies = {tenant: item["path"] for tenant, item in sorted(members.items())}
+        taken |= set(copies.values())
         fits = _compiled(pattern)
-        out.append({"definition": definition, "pattern": pattern, "copies": {tenant: item["path"] for tenant, item in sorted(members.items())},
-                    "exclude": sorted(p for p in paths if fits.match(p) and p not in {item["path"] for item in members.values()})})
+        out.append({"definition": definition, "pattern": pattern, "copies": copies,
+                    "exclude": sorted(p for p in paths if fits.match(p) and p not in copies.values())})
     return sorted(out, key=lambda t: t["definition"])
 
 
@@ -197,15 +228,12 @@ def write(catalog: Catalog, found: list[dict]) -> dict:
         if head and not prior.get("template") and not prior.get("retired"):
             skipped.append(f"{t['definition']}: a registered table, so not made the template of {t['pattern']}. Name its copies with `odcl instances`")
             continue
-        kept = prior.get("instances") or []
-        patterns = sorted({t["pattern"], *(p for p in kept if not p.startswith("!"))})
-        exclude = sorted({*t["exclude"], *(p[1:] for p in kept if p.startswith("!"))})
+        kept = Patterns(prior.get("instances"))
         try:
-            made = define(catalog, t["definition"], patterns, exclude)
+            made = define(catalog, t["definition"], [t["pattern"], *kept.globs], [*t["exclude"], *kept.exclusions])
         except CatalogError as e:
             skipped.append(f"{t['definition']}: {e}")
             continue
         written.append({"definition": key, "pattern": t["pattern"], "tenants": len(t["copies"]), "exclude": t["exclude"], "change": made["change"]})
-    for t in written:  # again, now that every template has its columns: a template's lineage names those of the ones before it
-        sync(catalog, t["definition"])
+    settle(catalog, [t["definition"] for t in written])  # together, now that each has its columns
     return {"templates": written, "skipped": skipped}
