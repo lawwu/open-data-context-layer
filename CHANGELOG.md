@@ -7,6 +7,28 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+Run `odcl migrate` after upgrading (migration 0019).
+
+- Tenant aliases. A tenant often has a different name in each layer (`acme-prod-4821` in its source project, `acme` in a
+  feature table's name), and was counted as two tenants. See [A tenant's other names](docs/importing.md#a-tenants-other-names).
+  - `odcl tenants alias TENANT [NAME...]` gives a tenant's key its other names; `odcl tenants unalias` takes names
+    back and `odcl tenants aliases` lists them. `odcl import --tenant-aliases FILE [--replace]` reads them from the
+    system that owns tenants.
+  - A pattern's `{tenant}` match, `--tenant` and `?tenant=`, a claim's `tenant:`, a join's tenant and a coverage row are
+    read as the tenant's key. Adding a name moves what was stored under it to the key.
+  - Once any tenant is known by key, a match that is no known name is `unresolved` in `odcl tenants DEFINITION`, and is
+    not counted as a tenant. With no keys recorded, every match is a tenant, as before.
+  - A join's tenant is kept lowercased, as keys are.
+- Template definitions, for tables a pipeline builds once per tenant with the tenant in the name, where no table is
+  the definition. See [Templates: a definition with no table](docs/importing.md#templates-a-definition-with-no-table).
+  - `odcl define DEFINITION PATTERN... [--exclude PATTERN...]` registers a table entry marked `template`, with no table
+    of that name. Its columns are the columns every copy has, and its lineage is its copies' lineage with each parent
+    read as its definition. An import that changes a copy reads its template again.
+  - `--exclude` (also on `odcl instances`) keeps out tables a pattern matches that are no tenant's copy, such as one
+    pooled across tenants. The definition lists them as `across_tenants`.
+  - `odcl import --dataform … --templates` and `odcl import --dbt … --templates` register the templates among what they
+    read: tables alike but for a known tenant's name, from one file or the same query.
+
 ## 0.5.0 (2026-12-09)
 
 Run `odcl migrate` after upgrading (migrations 0017 and 0018).

@@ -96,9 +96,17 @@ def _instances(catalog, kind, key, value):
         return {}, []
     from .tenants import TENANT
     patterns = sorted({i.lower().removeprefix("table:") for i in names(value, "instances", 50)})
-    require(all(GLOB.match(i.replace(TENANT, "*", 1)) for i in patterns), "instances",
+    require(all(GLOB.match(i.replace(TENANT, "*", 1)) for i in patterns if not i.startswith("!")), "instances",
             "An instance pattern is a table path with * ? or [ ] in it, like t-*.sales.orders, or with the tenant's part named once: t-{tenant}.sales.orders")
+    require(all(GLOB.match(i[1:]) for i in patterns if i.startswith("!")), "instances",
+            "An exclusion is ! and a table path, with * ? or [ ] in it if it names several: !features.bronze_pooled_*")
+    require(not patterns or any(not i.startswith("!") for i in patterns), "instances", "An exclusion keeps tables out of what a pattern matches: give a pattern too")
     return ({"instances": patterns} if patterns else {}), catalog._instance_links(key, patterns)
+
+
+def _template(catalog, kind, key, value):
+    require(value is None or isinstance(value, bool), "template", "template is true or false")
+    return ({"template": True} if value else {}), []
 
 
 def _created_by(catalog, kind, key, value):
@@ -123,6 +131,7 @@ FIELDS: tuple[Field, ...] = (
     Field("domain", ("table", "project", "term"), _domain, beside=True, relation="in_domain", single=True),
     Field("synonyms", ("term",), _synonyms),
     Field("instances", ("table",), _instances, beside=True),
+    Field("template", ("table",), _template, beside=True),
     # stored in the body
     *_text_fields(),
     Field("pii", DATA, _pii, beside=True),

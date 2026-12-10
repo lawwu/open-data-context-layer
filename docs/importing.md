@@ -11,6 +11,7 @@ Where the catalog's tables, columns and lineage come from, and what each import 
 - Each entry records the file that defines it and the commit that last changed that file, with a link when the repository has a web address.
 - Importing again changes nothing unless something changed. Redefining a table does not create new revisions of everything built from it; those entries report that their input changed.
 - A column that sqlglot cannot trace fully (a row count, for example) is tagged `lineage:partial`.
+- With `--templates`, models written alike once per tenant are registered as copies of one template: see [Templates: a definition with no table](#templates-a-definition-with-no-table).
 
 ## Importing from BigQuery
 
@@ -121,6 +122,8 @@ This reads one workflow invocation and the compilation result it ran, with free 
 
 Import an invocation by name for now. Discovering invocations is not built yet.
 
+When the repository builds one table per tenant from one file, `--templates` registers the template as their definition: see [Templates: a definition with no table](#templates-a-definition-with-no-table).
+
 ## Importing SQL definitions from anywhere
 
 A registry, a hand-kept list of views, or any tool odcl has no importer for can write its definitions as JSON Lines, one table per line, and odcl reads them the way it reads a Dataform compilation: each column is traced through the SELECT, `SELECT *` expands to what the catalog knows of the tables read, and a column traced only in part is tagged `lineage:partial`.
@@ -208,6 +211,7 @@ uv run odcl instances core.hr.pay_lines 't-{tenant}.hr.pay_lines'
 - **A copy inherits what its definition says.** The definition's claims (traps, vocabulary, statistics, coverage), joins, glossary terms, privacy fields and data-quality results show on each copy and on its columns, marked `from_definition` ("from the definition" on the page). A copy can say its own beside them, and its own privacy field or term wins over the inherited one. Nothing is written to the copy: change the definition and every copy reads the change.
 - **A fact can be about one tenant.** A claim in a page (`tenant: acme`, see [Traps and other typed claims](describing-data.md#traps-and-other-typed-claims)) and a join (`--tenant acme`) made about the definition hold for that tenant only: its copy shows them and the others do not. What a page says about a copy itself is taken as said for that copy's tenant.
 - **Shown** on both: a definition lists its patterns and copies, and a copy names its definition and tenant. `Catalog.set_instances` is the Python interface; `odcl instances DEFINITION` with no patterns clears them.
+- **When no table is the definition**, or a tenant goes by different names in different layers, see [Templates: a definition with no table](#templates-a-definition-with-no-table) and [A tenant's other names](#a-tenants-other-names).
 
 ### Definition first
 
@@ -270,3 +274,63 @@ uv run odcl import --coverage pay_lines.jsonl --definition core.hr.pay_lines --r
 
   It gives no `first` and `last`: no free call says which dates a table's data spans. `sounding export` needs a Sounding newer than 0.9.0.
 - **Where the listing comes from.** Any query that lists the copies will do, such as one over each project's `INFORMATION_SCHEMA.TABLES` and `COLUMNS`, or a deployment tool's inventory. odcl reads the file and never queries the tenants' data itself. `POST /v1/coverage` (`{"rows": […], "definition", "replace"}`) and `odcl.tenants.record_coverage` take the same rows, as an importer.
+
+### A tenant's other names
+
+A tenant often has a different name in each layer: `acme-prod-4821` in its source project `t-acme-prod-4821`, `acme` in the feature table `features.bronze_acme_pay_lines`. Left alone, those are two tenants, and a trap recorded for one never reaches the other's copies. Give the tenant one key and say its other names:
+
+```sh
+uv run odcl tenants alias acme acme-prod-4821 t-acme-prod-4821 ACME
+uv run odcl tenants alias initech                      # a key alone makes the tenant known
+uv run odcl tenants aliases                            # every key, its names, and what is unresolved
+uv run odcl import --tenant-aliases tenants.jsonl      # {"tenant": "acme", "aliases": ["acme-prod-4821", "ACME"]}
+```
+
+- **Everything goes through the names.** A pattern's `{tenant}` match, `--tenant` and `?tenant=`, a claim's `tenant:` in a page, a join's tenant and a coverage row are all read as the tenant's key, and the key is what is stored. So `t-acme-prod-4821.hr.pay_lines` and `features.bronze_acme_pay_lines` are both acme's, and `odcl show core.hr.pay_lines --tenant acme-prod-4821` reads the same as `--tenant acme`.
+- **What was stored before moves to the key.** Adding a name re-resolves each definition's copies (one new revision of a definition whose copies' tenants changed), moves coverage rows and hand-recorded joins to the key, and reads a claim a page wrote under the old name as the key's. Names are kept lowercased, like keys.
+- **A name is of one tenant.** `odcl tenants alias` refuses a name another tenant has; take it back first with `odcl tenants unalias NAME...`. Naming a key there removes the tenant and all its names. What was stored under the key stays there; a copy whose path says the name is of that name again.
+- **Unresolved, not a new tenant.** Once any tenant is known by key, a `{tenant}` match or a coverage row that is no known name is `unresolved`: `odcl tenants DEFINITION` lists it, marked, and leaves it out of the count ("in 9 tenants"), so a table such as `features.gold_pooled_prediction` does not pass for a tenant called `pooled`. Give it to its tenant with `odcl tenants alias`, or keep the table out with `--exclude` (below). With no keys recorded, every match is a tenant, as before.
+- **From the system that owns tenants.** odcl keeps keys and names only: no display names, contacts or anything else about a tenant. An import of that system's listing keeps the names current: `--tenant-aliases FILE` (a JSON list or JSON Lines) gives each name it lists to the tenant it lists it for, whoever had it, and with `--replace` removes the keys and names it leaves out. `POST /v1/tenant-aliases` (`{"rows": […], "replace"}`) and `odcl.tenants.record_aliases` take the same rows, as an importer; `POST /v1/tenants/{tenant}/aliases` (`{"aliases": […]}`), `POST /v1/tenants/unalias` and `GET /v1/tenants` are the commands above.
+
+### Templates: a definition with no table
+
+A pipeline often builds one table per tenant from one template, with the tenant in the table's name:
+
+```text
+features.bronze_acme_pay_lines
+features.bronze_initech_pay_lines
+features.bronze_pooled_pay_lines      <- across tenants, not a tenant
+```
+
+No table here is the definition: the definition is the template in the pipeline's code. `odcl define` registers it without a table of that name:
+
+```sh
+uv run odcl define features.bronze_pay_lines 'features.bronze_{tenant}_pay_lines' --exclude 'features.bronze_pooled_*'
+```
+
+```text
+table:features.bronze_pay_lines  added  (revision …)
+  template of 2 tables in 2 tenants
+  copy: table:features.bronze_acme_pay_lines  (tenant acme)
+  copy: table:features.bronze_initech_pay_lines  (tenant initech)
+  columns every copy has (3): amount, pay_code, tenant_id
+  built from: core.hr.pay_lines
+```
+
+- **A definition like any other.** The template is a table entry marked `template: true`. Search, the tables list and `find_data` return it once ("in 2 tenants") in place of its copies, its copies inherit what is said of it, and `odcl tenants` rolls its tenants up. Describe it, add traps and joins, and tag its columns as for any table.
+- **Its columns are the columns every copy has**, of the copies whose columns are known (registered, or given by a coverage listing), with the type and description the first copy gives. A column only some copies have shows as a schema difference in `odcl tenants`. A column that stops being shared is retired, and comes back when every copy has it again. What people say of the template's columns is kept.
+- **Its lineage is its copies' lineage, at the definition level.** Each parent of a copy is read as its definition: `features.bronze_acme_pay_lines` is built from `t-acme-prod-4821.hr.pay_lines`, so `features.bronze_pay_lines` is built from `core.hr.pay_lines`, column by column. A template built from another template names that template.
+- **It follows its copies.** An import that registers or changes a copy, or a column of one, reads the templates it touched again at its end. `odcl define NAME` with no patterns reads one again by hand, keeping its patterns.
+- **`--exclude`** keeps out tables the patterns match that are no tenant's copy. It is kept as a pattern that starts with `!` (`!features.bronze_pooled_*`), and `odcl instances` takes it too. An excluded table stays an entry of its own, and the definition lists it under `across_tenants`.
+- **A name that is taken.** `odcl define` refuses the path of a registered table: say that table's copies with `odcl instances` instead. `POST /v1/templates/{name}` (`{"patterns": […], "exclude": […]}`) and `odcl.templates.define` are the same, as an editor.
+
+**Found by an import.** With `--templates`, a Dataform or dbt import registers the templates among what it read:
+
+```sh
+uv run odcl import --dataform projects/P/locations/L/repositories/R/workflowInvocations/I --templates
+uv run odcl import --dbt target --templates
+```
+
+Tables are of one template when their paths differ only where each names a known tenant, and they come from one file (a Dataform loop over tenants) or from the same query once the tenant's names are taken out of it (for dbt, the model's SQL before it was compiled, so a macro called once per tenant reads the same). A template needs two tenants. A table that fits the pattern with something that is no tenant, such as `pooled`, is excluded from it. The import says each template it wrote, and names in `skipped` any whose name is a registered table.
+
+Detection goes by the tenants the catalog knows by key, so record them first ([A tenant's other names](#a-tenants-other-names)); with none, `--templates` is refused. Names alone are not enough to go by: a loop over entities (`stg_orders`, `stg_customers`) looks the same as a loop over tenants.

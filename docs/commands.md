@@ -19,12 +19,12 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl uses PROJECT [--upstream] [--revision REV]` | What did this project use, now or at an older revision of it? |
 | `odcl use PROJECT KEY... [--for TEXT]` | Record that a project used data |
 | `odcl add table\|column\|project ...` | Register by hand |
-| `odcl import --dbt PATH [--select MODEL...]` | Read a dbt project |
+| `odcl import --dbt PATH [--select MODEL...] [--templates]` | Read a dbt project; `--templates` registers a template for models written alike once per known tenant |
 | `odcl import --bigquery TABLE...` | Read tables and their columns from BigQuery |
 | `odcl import --postgres URL [--schema S...]` | Read a PostgreSQL database's tables, views, view lineage and foreign keys |
 | `odcl sync bigquery-jobs --project PROJECT [--since T --until T \| --pipeline-run JOB [--task T]]` | Read the query jobs a project ran since the last sync, or in one window |
 | `odcl history table KEY [--since 7d] [--patterns]` | Which query jobs read or wrote this table? |
-| `odcl import --dataform INVOCATION` | Read what a Dataform run compiled and how each action ran |
+| `odcl import --dataform INVOCATION [--templates]` | Read what a Dataform run compiled and how each action ran; `--templates` registers a template for tables one file builds once per known tenant |
 | `odcl handoff --invocation INVOCATION --target TABLE --snapshot SNAPSHOT` | Record that a build handed on a snapshot of its output |
 | `odcl explain dataset SNAPSHOT[@TIME]` | Which build, job, file and inputs a dataset version came from |
 | `odcl record dataset-files --pipeline-run JOB --task TASK --output NAME [--from-table TABLE] [--export-job P:L.JOB \| --find-export-job]` | Record the files a pipeline task exported as a dataset version, bound to the BigQuery job that wrote them |
@@ -34,8 +34,12 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl joins list KEY [--tenant T]` | The joins someone measured on a table or through a column, those that do not work first |
 | `odcl joins record LEFT=RIGHT... [--fails] [--rate] [--tenant] [--query] [--measured] [--says]` | Record a join someone measured, or one that does not work |
 | `odcl joins retract JOIN` | Take back a join recorded by hand |
-| `odcl instances DEFINITION PATTERN...` | Say which tables are copies of a definition (`'t-{tenant}.hr.pay_lines'` names each copy's tenant), so lineage, users and what the definition says go through them |
+| `odcl instances DEFINITION PATTERN... [--exclude PATTERN...]` | Say which tables are copies of a definition (`'t-{tenant}.hr.pay_lines'` names each copy's tenant), so lineage, users and what the definition says go through them |
 | `odcl tenants DEFINITION [--tenant T] [--limit N]` | Which tenants have a definition's table, what differs between them summed up, then each tenant |
+| `odcl tenants alias TENANT [NAME...]` | Say a tenant's key and the other names it goes by, so its copies in every layer are one tenant's |
+| `odcl tenants unalias NAME...`, `odcl tenants aliases` | Take names back; list the tenants known by key, their names, and the names in table paths that are no known tenant |
+| `odcl define DEFINITION [PATTERN...] [--exclude PATTERN...]` | Register a template definition: tables built once per tenant (`'features.bronze_{tenant}_pay_lines'`), with no table that is the definition |
+| `odcl import --tenant-aliases FILE [--replace]` | Read tenants' keys and other names from the system that owns tenants |
 | `odcl measurements TABLE [--limit N]` | What was measured of a table: its rows, size and when its data last changed, newest first |
 | `odcl import --measurements FILE [--source NAME]` | Read rows, bytes and freshness of tables from JSON, or from tables as `sounding export` prints them |
 | `odcl import --coverage FILE [--definition TABLE] [--replace]` | Read which tenants have a definition's table, with rows, dates and columns, without registering each copy |
