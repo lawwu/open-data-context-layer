@@ -11,7 +11,7 @@ DERIVED_FROM = {"table": ["core.raw.sales"], "column": ["core.sales.daily_totals
 VALUES = {"derived_from": DERIVED_FROM, "references": ["core.ref.stores.id"],
           "terms": ["gross"], "domain": "finance", "synonyms": ["NR"], "instances": ["t-*.sales.daily_totals"], "system": "bigquery", "layer": "gold",
           "owner": "ana", "type": "view", "dtype": "NUMERIC", "definition": "amount - fee", "repository": "repo", "status": "live", "pii": True,
-          "data_category": "financial", "retention": "400d", "scrubbing": "hashed", "created_by": {"kind": "script", "path": "make.py"}}
+          "data_category": "financial", "retention": "400d", "scrubbing": "hashed", "created_by": {"kind": "script", "path": "make.py"}, "template": True}
 
 
 @pytest.fixture

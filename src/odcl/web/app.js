@@ -209,6 +209,9 @@ function tenantsSection(entry) {
       covered && covered.rows !== null ? `; ${covered.rows.toLocaleString()} rows in all` : "", covered && covered.first ? `; data from ${covered.first} to ${covered.last || "now"}` : "",
       ". What holds for every tenant is on this page; what differs is summed up here."),
     rollupRows(entry),
+    (t.unresolved || []).length ? h("p", {}, h("span", { class: "status warning" }, "△ unresolved"), ` ${plural(t.unresolved.length, "name")} in table paths of no known tenant: `,
+      h("span", { class: "muted" }, `${t.unresolved.slice(0, 20).join(", ")}${t.unresolved.length > 20 ? ", …" : ""}`)) : null,
+    (t.across_tenants || []).length ? h("p", { class: "muted" }, "Across tenants, not a tenant's copy: ", t.across_tenants.map((k, n) => [n ? ", " : "", entryLink(k, short(k))])) : null,
     h("details", { ontoggle: load }, h("summary", {}, "Each tenant"), rows)];
 }
 
@@ -661,6 +664,7 @@ async function entryPage(key, params = new URLSearchParams()) {
       ["Referenced by", (entry.referenced_by || []).length ? entry.referenced_by.map((d, n) => [n ? ", " : "", entryLink(d.key || d.column, (d.title || d.column).replace(/^column:/, ""))]) : null],
       ["Copy of", (entry.copy_of || []).length ? entry.copy_of.map((d, n) => [n ? ", " : "", entryLink(d.key, d.title)]) : null],
       ["Tenant", typeof entry.tenant === "string" ? entry.tenant : null],
+      ["Template", entry.template ? "No table of this name exists: one is built per tenant. Its columns are those every copy has." : null],
       ["Copies", (entry.instances || []).length ? [entry.instances.map((p, n) => [n ? ", " : "", h("code", {}, p)]),
         ` match ${(entry.copies || []).length}: `, (entry.copies || []).slice(0, 12).map((d, n) => [n ? ", " : "", entryLink(d.key, d.title)]),
         (entry.copies || []).length > 12 ? h("span", { class: "muted" }, ` and ${(entry.copies.length - 12).toLocaleString()} more`) : null] : null],
