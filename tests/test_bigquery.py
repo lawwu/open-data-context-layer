@@ -193,8 +193,28 @@ def test_tables_are_registered_with_nested_columns_and_importing_again_changes_n
     nested = catalog.get("column:data-p.frozen.shift_inputs_b042.shift.hours_at_cutoff")
     assert nested["description"] == "Hours at the cutoff" and nested["source"]["bigquery"]["path"] == "Shift.hours_at_cutoff"  # BigQuery's own spelling
 
+    assert table["measured"]["rows"] == 10 and table["measured"]["source"] == "bigquery" and table["traps"] == []
     snapshot._properties["numRows"] = "999"  # row counts move without the definition changing
     assert bq.import_tables(catalog, ["data-p.frozen.shift_inputs_b042"], client=client) == empty(added=0, unchanged=4)
+    again = catalog.get("data-p.frozen.shift_inputs_b042")
+    assert again["revision"] == table["revision"] and again["measured"]["rows"] == 999  # kept beside the entry, which is not redefined
+
+
+def test_a_table_that_must_be_filtered_on_its_partition_says_so_as_a_trap(catalog, database, capsys):
+    events = gbq.Table("data-p.raw.events", schema=[gbq.SchemaField("event_date", "DATE"), gbq.SchemaField("name", "STRING")])
+    events._properties |= {"numRows": "5000000", "numBytes": "7200000000", "lastModifiedTime": "1796716800000", "numPartitions": "400",
+                           "timePartitioning": {"type": "DAY", "field": "event_date"}, "requirePartitionFilter": True}
+    bq.import_tables(catalog, ["data-p.raw.events"], client=Mock(get_table=Mock(return_value=events)))
+    table = catalog.get("data-p.raw.events")
+    assert table["source"]["bigquery"]["require_partition_filter"] is True
+    assert [(t["severity"], t["says"], t["document"], t["source"]) for t in table["traps"]] == [
+        ("medium", "Queries must filter on the partition column event_date: BigQuery rejects them otherwise", None, "bigquery")]
+    assert (table["measured"]["rows"], table["measured"]["bytes"], table["measured"]["partitions"], table["measured"]["modified"][:10]) == (
+        5000000, 7200000000, 400, "2026-12-08")
+    assert [t["on"] for t in catalog.get("data-p.raw.events.name")["traps"]] == ["table:data-p.raw.events"]  # a column meets its table's
+    assert main(["--database-url", database, "find", "events", "--kind", "table"]) == 0
+    out = capsys.readouterr().out
+    assert "5,000,000 rows · 7.2 GB · modified 2026-12-08" in out and "! trap (medium): Queries must filter on the partition column event_date" in out and "[bigquery]" in out
 
 
 def test_the_command_line_syncs_and_shows_a_tables_history(database, monkeypatch, capsys):

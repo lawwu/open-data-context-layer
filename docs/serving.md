@@ -24,6 +24,7 @@ The web page has a page each for Tables (filtered by layer and system), Projects
 | `GET /v1/models?project=`, `GET /v1/models/{name}/versions/{version}/trace` | `models`, `explain_model` |
 | `GET /v1/runs?system=` | `runs` |
 | `GET /v1/entries/{key}/joins?tenant=` | `joins.for_entry`: the joins measured on a table or through a column |
+| `GET /v1/entries/{key}/measurements?limit=` | `measurements.for_entry`: a table's rows, size and freshness, the newest reading first |
 | `GET /v1/entries/{key}/tenants?tenant=&limit=` | `tenants`: which tenants have a definition's table, what differs between them summed up, then each tenant |
 | `GET /v1/overview` | `overview` |
 | `GET /v1/operations` | every route here, the role it needs and the fields it takes |
@@ -31,7 +32,7 @@ The web page has a page each for Tables (filtered by layer and system), Projects
 
 URL-encode keys and references in the path. Errors come back as `{"error": {"code", "message"}}`, with 404 for something not registered and 400 for a request the catalog refuses.
 
-The same server takes annotations from signed-in users (see [Users and sign-in](#users-and-sign-in)): `POST /v1/projects`, `POST /v1/projects/{name}/uses`, `POST /v1/privacy`, `POST /v1/entries/{key}/created-by`, `/references` and `/instances`, `POST /v1/joins` and `/v1/joins/{join}/retract`, `POST /v1/coverage` (as an importer), and `POST /v1/models/{name}/versions/{version}/relied-on`, each with a JSON body of the same fields as the Python operation. `GET /v1/me` says who is signed in; `/v1/me/tokens` and `/v1/users` manage tokens and users.
+The same server takes annotations from signed-in users (see [Users and sign-in](#users-and-sign-in)): `POST /v1/projects`, `POST /v1/projects/{name}/uses`, `POST /v1/privacy`, `POST /v1/entries/{key}/created-by`, `/references` and `/instances`, `POST /v1/joins` and `/v1/joins/{join}/retract`, `POST /v1/coverage` and `POST /v1/measurements` (as an importer), and `POST /v1/models/{name}/versions/{version}/relied-on`, each with a JSON body of the same fields as the Python operation. `GET /v1/me` says who is signed in; `/v1/me/tokens` and `/v1/users` manage tokens and users.
 
 Unless the server runs with `--require-sign-in` or single sign-on, anyone who can reach it can read the whole catalog. That is why it listens on 127.0.0.1 unless `--host` says otherwise. Writes always need a signed-in user whose role allows them: someone who did not sign in is never taken for a direct database connection, so they cannot revoke tokens or read others' alert subscriptions either. OpenLineage events are taken only with `--accept-lineage`, from an importer's API token or, with `ODCL_LINEAGE_TOKEN` set, that shared token. Until the first user is made, an event without a token is accepted, as before users existed, and the server says so when it starts; after that, one is refused. A request the server fails on gets a 500 with a short message, its details in the server's log, and a client has 30 seconds to send a request.
 
