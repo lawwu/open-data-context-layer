@@ -7,6 +7,12 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+- `odcl export okf DIR [--copies]` writes the catalog as an [Open Knowledge Format](https://okf.md/spec/) bundle, version 0.3: a
+  Markdown file with YAML frontmatter for each table (its columns under `# Schema`, its traps, joins and lineage), project,
+  glossary term, domain and document, and an `index.md` in every folder. The same catalog gives the same bytes, so the folder
+  diffs in git. The export goes one way, and leaves out what the format has no place for: history, pinned revisions, what
+  holds for one tenant, measurements, quality results and runs. See [Exporting](docs/exporting.md).
+
 ## 0.6.0 (2026-12-10)
 
 Run `odcl migrate` after upgrading (migration 0019).
