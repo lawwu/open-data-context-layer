@@ -40,6 +40,7 @@ from . import runs
 from .history import retired_sql
 
 KINDS = ("table", "column", "project", "document", "term", "domain")
+MANY_ENTRIES = 1000  # past this many, users are counted from what projects use, not from each entry down
 
 
 DESCRIBED = ("table", "column", "project", "term", "domain")  # what a document can describe
@@ -637,9 +638,48 @@ class Catalog:
 
     def _user_counts(self, keys: list[str]) -> dict[str, int]:
         """How many projects depend on each table or column, counted the way `_users` finds them, for many entries
-        at once: one recursive query walks lineage down from all of them, and one more reads the uses."""
+        at once. A page of entries is walked down to what uses it; a whole list is cheaper counted from what projects
+        use, which is far less than what there is."""
         if not keys:
             return {}
+        return self._user_counts_up(keys) if len(keys) > MANY_ENTRIES else self._user_counts_down(keys)
+
+    def _user_counts_up(self, keys: list[str]) -> dict[str, int]:
+        """Each used entry, with its table or its columns, hands its projects up its lineage: one recursive query reads
+        the edges above everything used, and every entry met on the way has those projects as users."""
+        using: dict[str, set[str]] = {}   # an entry whose use, or whose table's or column's use, makes a project depend on it
+        whole: dict[str, set[str]] = {}   # a table used as a whole -> the projects that use it
+        for u in self.db.execute("""
+                SELECT DISTINCT u.source_key AS project, u.target_key AS key, CASE WHEN t.kind = 'column' THEN r.body ->> 'table' END AS tbl
+                FROM current_links u JOIN entries t ON t.key = u.target_key JOIN revisions r ON r.id = t.head_revision WHERE u.relation = 'uses'"""):
+            using.setdefault(u["key"], set()).add(u["project"])
+            if u["tbl"]:  # a project that uses a column depends on what its table is built from
+                using.setdefault(u["tbl"], set()).add(u["project"])
+            else:
+                whole.setdefault(u["key"], set()).add(u["project"])
+        for r in self.db.execute("SELECT e.key, r.body ->> 'table' AS tbl FROM entries e JOIN revisions r ON r.id = e.head_revision "
+                                 "WHERE e.kind = 'column' AND r.body ->> 'kind' = 'column' AND r.body ->> 'table' = ANY(%s)", (list(whole),)):
+            using.setdefault(r["key"], set()).update(whole[r["tbl"]])  # and one that uses a table, on what each of its columns is built from
+        above: dict[str, list[str]] = {}  # an entry -> what it is built from, for every entry at or above a used one
+        for r in self.db.execute("""
+                WITH RECURSIVE copies AS MATERIALIZED (SELECT * FROM copy_edges), reach(near, key) AS (
+                  SELECT NULL::text COLLATE "C", k COLLATE "C" FROM unnest(%s::text[]) AS k
+                  UNION
+                  SELECT l.near, l.far FROM reach CROSS JOIN LATERAL """ + _edges("source_key", "target_key") + """ l)
+                SELECT near, key AS far FROM reach WHERE near IS NOT NULL""", (list(using),)):
+            above.setdefault(r["near"], []).append(r["far"])
+        queue = deque(using)  # hand each entry's projects up to what it is built from, until nothing new arrives
+        while queue:
+            near = queue.popleft()
+            for far in above.get(near, ()):
+                known = using.setdefault(far, set())
+                if not using[near] <= known:
+                    known |= using[near]
+                    queue.append(far)
+        return {key: len(using.get(key, ())) for key in keys}
+
+    def _user_counts_down(self, keys: list[str]) -> dict[str, int]:
+        """One recursive query walks lineage down from all of the entries, and one more reads the uses of what it met."""
         reach: dict[str, set[str]] = {key: {key} for key in keys}
         for r in self.db.execute("""
                 WITH RECURSIVE copies AS MATERIALIZED (SELECT * FROM copy_edges), reach(origin, key) AS (

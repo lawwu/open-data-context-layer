@@ -14,7 +14,8 @@ Run `odcl migrate` after upgrading (migration 0020).
   - The web page's tables list shows 100 tables a page, with Previous and Next, and answers in about 0.2 s, from 8 s.
     It reads `GET /v1/tables/page?layer=&system=&sort=&limit=&offset=` (`Catalog.table_page`), which answers
     `{tables, total, layers, systems}` and counts only the tables on the page. `GET /v1/tables` and `odcl tables`
-    still answer every table.
+    still answer every table, in about 2.5 s, from 5.8 s: a list of more than a thousand entries counts its users
+    from what projects use rather than from each entry down.
   - A table's page answers in about 0.1 s, from 1.2 s: the tables read with it are found from its own jobs.
   - Search and "most read first" rank by reads kept per table and day (`table_reads`), filled by the migration and
     kept current by `odcl sync bigquery-jobs`.
