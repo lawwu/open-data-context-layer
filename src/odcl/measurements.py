@@ -8,8 +8,8 @@ anything that can write a line of JSON per table can say the same:
     {"table": "core.sales.orders", "rows": 1204551, "bytes": 3400000000, "modified": "2026-12-08T06:10:00Z",
      "partitions": 730, "expires": null, "observed_at": "2026-12-09T07:00:00Z"}
 
-A table as `sounding describe` prints it is read as it is (`fqn`, `num_rows`, `num_bytes`, `num_partitions`,
-`storage`). All of the numbers are optional, and one that is absent is unknown, never zero. A reading is kept when
+A table as `sounding export` and `sounding describe` print it is read as it is (`fqn`, `num_rows`, `num_bytes`,
+`num_partitions`, `storage`, and `harvested_at` as when it was observed). All of the numbers are optional, and one that is absent is unknown, never zero. A reading is kept when
 it differs from the newest one for that table; one that finds the same only says the numbers still held
 (`checked_at`). A table that is not registered is named in the result, not refused.
 """
@@ -55,7 +55,7 @@ def reading(row: dict, where: str = "a reading") -> dict:
             "row_count": _whole(_first(row, "rows", "num_rows"), where, "rows"), "bytes": _whole(_first(row, "bytes", "num_bytes"), where, "bytes"),
             "modified_at": _when(row.get("modified"), where, "modified"), "partitions": _whole(_first(row, "partitions", "num_partitions"), where, "partitions"),
             "expires_at": _when(row.get("expires"), where, "expires"), "storage": storage or None,
-            "observed_at": _when(row.get("observed_at"), where, "observed_at")}
+            "observed_at": _when(_first(row, "observed_at", "harvested_at"), where, "observed_at")}
 
 
 def record(catalog: Catalog, rows: list[dict], source: str) -> dict:

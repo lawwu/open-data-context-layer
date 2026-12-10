@@ -37,7 +37,7 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl instances DEFINITION PATTERN...` | Say which tables are copies of a definition (`'t-{tenant}.hr.pay_lines'` names each copy's tenant), so lineage, users and what the definition says go through them |
 | `odcl tenants DEFINITION [--tenant T] [--limit N]` | Which tenants have a definition's table, what differs between them summed up, then each tenant |
 | `odcl measurements TABLE [--limit N]` | What was measured of a table: its rows, size and when its data last changed, newest first |
-| `odcl import --measurements FILE [--source NAME]` | Read rows, bytes and freshness of tables from JSON, or from tables as `sounding describe` prints them |
+| `odcl import --measurements FILE [--source NAME]` | Read rows, bytes and freshness of tables from JSON, or from tables as `sounding export` prints them |
 | `odcl import --coverage FILE [--definition TABLE] [--replace]` | Read which tenants have a definition's table, with rows, dates and columns, without registering each copy |
 | `odcl privacy set KEY... [--pii] [--data-category] [--retention] [--scrubbing]` | Say which data is personal, how it is scrubbed and kept |
 | `odcl privacy export [--pii-only] [--table T]` | Every column with its privacy fields, as CSV |

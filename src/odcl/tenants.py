@@ -433,7 +433,7 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
 # ---- coverage: which tenants have a definition's table ------------------------------------------------------------
 def read_listing(path: str, what: str = "coverage") -> list[dict]:
     """A listing from a file: a JSON list of rows, JSON Lines, or JSON objects one after another, as a loop of
-    `sounding describe` prints them."""
+    `sounding describe` prints them. `sounding export` prints JSON Lines."""
     file = Path(path).expanduser()
     require(file.is_file(), what, f"{path} is not a file")
     content = file.read_text(encoding="utf-8")
@@ -465,8 +465,8 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
 
         {"table": "t-acme.hr.pay_lines", "rows": 1204551, "first": "2023-01-02", "last": "2026-12-08", "columns": ["tenant_id", "pay_code"]}
 
-    A table as `sounding describe` prints it is a row too (`fqn`, `num_rows`, `columns` with a `path` each), so a
-    harvest fills the listing in. `table` is the copy's path. The definition is the one whose pattern matches it, and the tenant what the
+    A table as `sounding export` prints it is a row too (`fqn`, `num_rows`, `columns` with a `path` each,
+    `harvested_at`), so a harvest fills the listing in. `table` is the copy's path. The definition is the one whose pattern matches it, and the tenant what the
     pattern's {tenant} part gives; a row can name either itself (`definition`, `tenant`), and `definition` here
     names it for every row. `rows`, `first` and `last` (the dates the data spans), `columns` and `observed_at` are
     all optional. A row is the latest observation of that definition and tenant. A row whose definition or tenant
@@ -505,7 +505,7 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
         require(count is None or (isinstance(count, int) and not isinstance(count, bool) and count >= 0), "coverage", f"{where}: rows is a count")
         first, last = _day(r.get("first")), _day(r.get("last"))
         require(not (first and last) or first <= last, "coverage", f"{where}: first is after last")
-        seen = r.get("observed_at")
+        seen = r.get("observed_at") or r.get("harvested_at")
         try:
             seen = datetime.fromisoformat(str(seen).replace("Z", "+00:00")) if seen else None
         except ValueError:
