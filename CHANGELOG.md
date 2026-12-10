@@ -7,6 +7,8 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+## 0.5.0 (2026-12-09)
+
 Run `odcl migrate` after upgrading (migrations 0017 and 0018).
 
 - Rows, size and freshness. What was measured of a table is kept beside its entry, so a table that grew is not a new
