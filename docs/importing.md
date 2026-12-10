@@ -159,6 +159,8 @@ uv run odcl references shop.public.orders.customer_id shop.public.customers.id  
 uv run odcl add column shop.public.orders customer_id --references shop.public.customers.id
 ```
 
+A join that is measured rather than declared, or one that does not work, is a [join with evidence](describing-data.md#joins-with-evidence), not a foreign key.
+
 Importers fill them in: BigQuery's table constraints and Postgres foreign keys. A key to a table that is neither registered nor in the same import is left out and named in the import's result as `unresolved`, for BigQuery and Postgres.
 
 ## Copies of one definition

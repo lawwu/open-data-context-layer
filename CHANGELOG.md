@@ -7,6 +7,24 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+Run `odcl migrate` after upgrading (migration 0016).
+
+- Typed claims: a `describes` item in a page's odcl block can say its `kind` (`trap`, `vocab`, `stat` or `coverage`) and a
+  `severity` (`high`, `medium`, `low`), and a page can make several claims about one entry. A trap is something that looks
+  right and is not, such as a table that sounds like the one you want and holds something else. Traps come first wherever
+  the entry is read: a "Known traps" panel at the top of a table's or column's page, `traps` at the front of each
+  `odcl find` and `find_data` result and of `odcl show` and `get_entry`, and `odcl docs` and `documents_for` list one row
+  per claim with traps first. A column gets its table's traps and a table its columns'. Each row of `documents_for`
+  now has `claim` and `severity` (null for what a page says without a kind), and a page that makes typed claims about an
+  entry has one row per claim instead of one row. See
+  [Traps and other typed claims](docs/describing-data.md#traps-and-other-typed-claims).
+- Joins with evidence: a page's odcl block can list the `joins` it measured, each with its column pairs (`on`), the
+  `match_rate`, the `tenant`, the `query` and the date (`measured`), and `works: false` for a join that does not work.
+  `odcl joins record` (the `record_join` MCP tool, `POST /v1/joins`) keeps one by hand, and `odcl joins retract` takes it
+  back. A table and each column of a join show them, in a "Joins" section, in `odcl show` and `get_entry`, and through
+  `odcl joins list`, `GET /v1/entries/{key}/joins` and the `joins_for` MCP tool, with the joins that do not work first. A
+  join whose columns were redefined since says so. See [Joins with evidence](docs/describing-data.md#joins-with-evidence).
+
 ## 0.3.0 (2026-11-24)
 
 Run `odcl migrate` after upgrading (migration 0015).

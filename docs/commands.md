@@ -31,6 +31,9 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl import --sql-definitions FILE.jsonl` | Read tables and the SELECT that builds each, from any source |
 | `odcl created-by TABLE SCRIPT\|NOTEBOOK\|URL [--command] [--note]` | Say what created a table or file |
 | `odcl references COLUMN TARGET...` | Say which column a column's values are drawn from (a foreign key) |
+| `odcl joins list KEY` | The joins someone measured on a table or through a column, those that do not work first |
+| `odcl joins record LEFT=RIGHT... [--fails] [--rate] [--tenant] [--query] [--measured] [--says]` | Record a join someone measured, or one that does not work |
+| `odcl joins retract JOIN` | Take back a join recorded by hand |
 | `odcl instances DEFINITION PATTERN...` | Say which tables are copies of a definition, so lineage and users go through them |
 | `odcl privacy set KEY... [--pii] [--data-category] [--retention] [--scrubbing]` | Say which data is personal, how it is scrubbed and kept |
 | `odcl privacy export [--pii-only] [--table T]` | Every column with its privacy fields, as CSV |

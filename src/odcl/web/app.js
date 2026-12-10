@@ -140,6 +140,58 @@ function severityBadge(severity) {
   return h("span", { class: cls }, severity);
 }
 
+// ---- traps and joins ------------------------------------------------------------------------------------------
+// What a page says about an entry can be a trap (looks right and is not), vocabulary, a statistic or coverage.
+function claimBadge(claim, severity) {
+  if (!claim) return null;
+  const level = severity || (claim === "trap" ? "medium" : null);
+  const cls = claim !== "trap" ? "status claim" : level === "high" ? "status critical" : level === "low" ? "status claim" : "status warning";
+  return h("span", { class: cls, title: claim === "trap" ? `A trap: looks right and is not (${level})` : `A ${claim} claim` }, claim === "trap" ? `△ trap · ${level}` : claim + (level ? ` · ${level}` : ""));
+}
+
+function sourceOf(item) {
+  return item.document ? [entryLink(item.document, item.title || short(item.document)), item.section ? [" ", h("code", { class: "muted" }, `#${item.section}`)] : null] : null;
+}
+
+function joinColumns(on) {
+  return on.map((p, n) => [n ? h("span", { class: "muted" }, " and ") : null, entryLink(p.left, short(p.left)), " = ", entryLink(p.right, short(p.right))]);
+}
+
+// The first thing on a table's or column's page: what to know before querying it.
+function knownTraps(entry) {
+  const traps = entry.traps || [], failing = (entry.joins || []).filter((j) => !j.works);
+  if (!traps.length && !failing.length) return null;
+  return h("section", { class: "traps", "aria-label": "Known traps" },
+    h("h2", {}, `Known traps (${traps.length + failing.length})`),
+    h("ul", {}, traps.map((t) => h("li", {},
+      h("div", {}, claimBadge("trap", t.severity), " ", h("span", { class: "says" }, t.says)),
+      h("div", { class: "muted" }, t.on !== entry.key ? [t.on.startsWith("table:") ? "About its table " : "About ", entryLink(t.on, t.on.startsWith("table:") ? undefined : t.on.split(".").pop()), " · "] : null,
+        sourceOf(t), t.changed_since ? [" ", h("span", { class: "status warning", title: "Redefined after the page said this" }, "△ redefined since")] : null))),
+    failing.map((j) => h("li", {},
+      h("div", {}, h("span", { class: "status critical" }, "△ join does not work"), " ", h("span", { class: "says" }, joinColumns(j.on))),
+      h("div", { class: "muted" }, j.says ? [j.says, " · "] : null, j.match_rate !== null ? `${percent(j.match_rate)} matched · ` : null, sourceOf(j) || `recorded by ${j.recorded_by}`)))));
+}
+
+function percent(rate) {
+  return `${(rate * 100).toFixed(rate >= 0.9995 || rate < 0.0005 ? 0 : 1)}%`;
+}
+
+function joinRows(joins) {
+  return table(["Join on", "Outcome", "Matched", "Tenant", "Measured", "Source"], joins.map((j) => [
+    [joinColumns(j.on), j.says ? h("div", { class: "muted" }, j.says) : null,
+      j.query ? h("details", {}, h("summary", { class: "muted" }, "Query"), h("pre", { class: "mono" }, j.query)) : null],
+    [j.works ? h("span", { class: "status good" }, "works") : h("span", { class: "status critical" }, "does not work"),
+      j.changed_since ? [" ", h("span", { class: "status warning", title: "A column of the join was redefined after it was recorded" }, "△ redefined since")] : null],
+    j.match_rate === null || j.match_rate === undefined ? "" : h("span", { title: "The share of the left side's rows that found a match" }, percent(j.match_rate)),
+    j.tenant || "", j.measured ? h("span", { class: "nowrap" }, j.measured) : "", sourceOf(j) || (j.recorded_by ? h("span", { class: "muted" }, `${j.recorded_by} · join ${j.id}`) : j.section ? h("code", { class: "muted" }, `#${j.section}`) : "")]));
+}
+
+function joinsSection(entry) {
+  const joins = entry.joins || [];
+  return joins.length ? [h("h2", {}, `Joins (${joins.length})`),
+    h("p", { class: "muted" }, "Joins someone measured. A foreign key is exact; these say what a join did, and which do not work."), joinRows(joins)] : null;
+}
+
 async function changesSection(key, since) {
   const box = h("div", {});
   const show = async (from) => {
@@ -479,6 +531,8 @@ async function searchPage(params) {
       h("div", {}, kindBadge(r.kind), " ", h("a", { class: "title", href: entryHref(r.key) }, r.title),
         r.layer ? h("span", { class: "muted" }, ` · ${r.layer}`) : null, r.dtype ? h("span", { class: "muted" }, ` · ${r.dtype}`) : null,
         r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, r.retired ? [" ", retiredBadge()] : null),
+      (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says,
+        t.on !== r.key ? h("span", { class: "muted" }, ` · about ${t.on.split(".").pop()}`) : null)),
       r.description ? h("p", {}, r.description) : null))) : h("p", { class: "muted" }, "Nothing matches every word."));
 }
 
@@ -492,7 +546,8 @@ async function entryPage(key) {
     h("h1", {}, entry.title),
     entry.retired ? h("div", { class: "missing" }, `△ No longer at its source: ${entry.retired_by || "its importer"} did not find it at its last import. What it was is kept in its history.`) : null,
     entry.description ? h("p", { class: "sub" }, entry.description) : h("p", { class: "sub muted" }, "No description yet."),
-    h("div", { class: "card" }, facts([
+    knownTraps(entry),
+    h("div", { class: "card", id: "entry-facts" }, facts([
       ["Key", h("code", {}, entry.key)],
       ["Table", entry.table ? entryLink(entry.table) : null],
       ["Type", entry.dtype], ["Definition", entry.definition ? h("code", {}, entry.definition) : null],
@@ -534,12 +589,14 @@ async function entryPage(key) {
   } else {
     const lineage = await api(`/v1/entries/${enc(entry.key)}/lineage?direction=both`);
     if (lineage.system === "bigquery") {
-      parts[4].append(h("div", { class: "console-row" }, consoleLink(gcp.table(entry.kind === "column" ? entry.table : entry.key), "Open in BigQuery")));
+      parts.find((part) => part && part.id === "entry-facts").append(h("div", { class: "console-row" }, consoleLink(gcp.table(entry.kind === "column" ? entry.table : entry.key), "Open in BigQuery")));
     }
     parts.push(h("h2", {}, ["Lineage ", h("a", { class: "aside", href: `#/lineage/${enc(entry.key)}` }, "Explore →")]), lineageGraph(lineage), lineageLists(lineage));
     if (entry.kind === "table") {
       parts.push(h("h2", {}, `Columns (${entry.columns.length})`),
-        table(["Column", "Type", "Description"], entry.columns.map((c) => [entryLink(c.key, c.title.split(".").pop()), c.dtype || "", c.description || ""]),
+        table(["Column", "Type", "Description"], entry.columns.map((c) => [[entryLink(c.key, c.title.split(".").pop()),
+          (entry.traps || []).some((t) => t.on === c.key) ? [" ", h("span", { class: "status warning", title: "A document records a trap about this column" }, "△ trap")] : null],
+          c.dtype || "", c.description || ""]),
           "No columns are registered."));
       const proposals = (await api(`/v1/privacy/proposals?table=${enc(entry.key)}&min_confidence=medium`).catch(() => ({}))).proposals || [];
       if (proposals.length) {
@@ -563,7 +620,7 @@ async function entryPage(key) {
     }
     if (entry.kind === "table") parts.push(await historySection(entry.key));
   }
-  parts.push(documentedIn(entry));
+  parts.push(joinsSection(entry), documentedIn(entry));
   if ((entry.quality?.results || []).length) {
     parts.push(h("h2", {}, ["Quality ", qualityBadge(entry.quality.status)]), qualityTable(entry.quality.results, entry.key));
   }
@@ -610,7 +667,7 @@ function documentedIn(entry) {
         d.section ? h("span", { class: "muted" }, " · ", h("code", {}, `#${d.section}`)) : null,
         d.through !== entry.key ? h("span", { class: "muted" }, " · about its table ", entryLink(d.through)) : null,
         d.changed_since ? [" ", h("span", { class: "status warning", title: "Redefined after the page described it" }, "△ redefined since the page described it")] : null),
-      d.says ? h("p", {}, d.says) : null)))
+      d.says || d.claim ? h("p", {}, claimBadge(d.claim, d.severity), d.claim ? " " : null, d.says) : null)))
       : h("p", { class: "muted" }, "No document describes this yet."));
 }
 
@@ -660,10 +717,14 @@ function documentPage(d) {
     h("h2", {}, `Describes (${d.describes.length})`),
     d.describes.length ? [...bySection.entries()].map(([section, links]) => h("div", {},
       h("h3", {}, section ? h("code", {}, `#${section}`) : "The whole page"),
-      table(["Entry", "Kind", "Says", ""], links.map((l) => [entryLink(l.key, l.title), kindBadge(l.kind), l.says || "", l.changed_since ? changedBadge() : ""]))))
+      table(["Entry", "Kind", "Says", ""], links.map((l) => [entryLink(l.key, l.title), kindBadge(l.kind),
+        (l.claims || []).length ? l.claims.map((c) => h("div", {}, claimBadge(c.claim, c.severity), " ", c.says || "")) : l.says || "",
+        l.changed_since ? changedBadge() : ""]))))
       : h("p", { class: "muted" }, d.retired ? "Nothing now." : "Nothing in the catalog yet."),
+    (d.joins || []).length ? [h("h2", {}, `Joins (${d.joins.length})`),
+      joinRows(d.joins.map((j) => ({ ...j, on: j.on.map(([left, right]) => ({ left, right })) })))] : null,
     unresolved.length ? [h("h2", {}, `Not found (${unresolved.length})`),
-      unresolved.map((u) => h("div", { class: "missing" }, "△ ", u.startsWith("section ") ? `names a ${u} that the page has no heading for` : `names ${u}, which the catalog does not have`))] : null,
+      unresolved.map((u) => h("div", { class: "missing" }, "△ ", u.startsWith("section ") ? `names a ${u} that the page has no heading for` : u.startsWith("join ") ? `says a ${u}` : `names ${u}, which the catalog does not have`))] : null,
     d.headings.length ? [h("h2", {}, "Headings"), h("ul", {}, d.headings.map((x) => h("li", { style: null }, "  ".repeat(x.level - 1), x.text, " ", h("code", { class: "muted" }, `#${x.anchor}`))))] : null,
     (d.relied_on_by || []).length ? [h("h2", {}, `Relied on by (${d.relied_on_by.length})`),
       table(["Model version", "Revision", "For", ""], d.relied_on_by.map((r) => [h("a", { href: `#/model/${enc(r.model)}/${enc(r.version)}` }, `${r.model} ${r.version}`),
@@ -1177,6 +1238,7 @@ const palette = (() => {
     pane.replaceChildren(
       h("div", {}, kindBadge(r.kind), r.retired ? [" ", retiredBadge()] : null),
       h("p", { class: `palette-title${lineage ? " mono" : ""}` }, lineage ? short(r.key) : r.title),
+      (r.traps || []).slice(0, 3).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says)),
       r.description ? h("p", { class: "palette-description" }, r.description) : null, facts,
       h("div", { class: "palette-actions" },
         h("a", { href: entryHref(r.key) }, "Open"), lineage ? h("a", { href: `#/lineage/${enc(r.key)}` }, "Explore lineage") : null,

@@ -44,6 +44,10 @@ KINDS = ("table", "column", "project", "document", "term", "domain")
 
 
 DESCRIBED = ("table", "column", "project", "term", "domain")  # what a document can describe
+# what kind of statement a page makes about an entry: something that looks right and is not, what a value or word
+# means, a number someone measured, or how much of the data it holds
+CLAIMS = ("trap", "vocab", "stat", "coverage")
+SEVERITIES = ("high", "medium", "low")  # a claim that does not say counts as medium
 DOCUMENT = re.compile(r"^[a-z0-9_][a-z0-9_.\-/@~+]{0,499}$")
 PATH = re.compile(r"^[a-z0-9_][a-z0-9_.\-$]{0,299}$")
 COLUMN = re.compile(r"^[a-z0-9_][a-z0-9_.\-$]{0,149}$")  # dots separate the levels of a nested field
@@ -137,6 +141,11 @@ def reference_entries(catalog, foreign_keys, registering: set[str]) -> tuple[lis
         else:
             unresolved.append(f"column:{table}.{column} -> {target}")
     return [("column", {"table": f"table:{t}", "name": c, "references": sorted(set(targets))}) for (t, c), targets in sorted(wanted.items())], unresolved
+
+
+def _trap_order(row: dict) -> tuple[int, int]:
+    """Traps before everything else a page says, the worst first; a claim that names no severity counts as medium."""
+    return (0, SEVERITIES.index(row["severity"] or "medium")) if row["claim"] == "trap" else (1, 0)
 
 
 def said_by(body: dict, importer: str) -> dict | None:
@@ -381,21 +390,43 @@ class Catalog:
 
     def _document(self, p: dict) -> dict:
         """A document entry: a Markdown page and the entries it describes. `describes` is a list of {key, section,
-        says}; every key must be registered (an importer reports the others as `unresolved`). A link pins the
-        target's current revision, and like `derived_from` keeps that pin while the page itself is unchanged, so the
-        catalog can say a target was redefined after the page described it."""
+        says, kind, severity}; every key must be registered (an importer reports the others as `unresolved`). A link
+        pins the target's current revision, and like `derived_from` keeps that pin while the page itself is
+        unchanged, so the catalog can say a target was redefined after the page described it.
+
+        An item with a `kind` (one of CLAIMS) is a typed claim, kept on its own with its `severity`; a page can make
+        several about one entry. Items without one are read together, as one untyped claim. `joins` is a list of
+        joins the page measured (see `odcl.joins`); they are current while this revision is the page's head."""
         repository, path = text(p.get("repository"), "repository", 300), text(p.get("path"), "path", 500)
         assert path is not None
         key = f"document:{repository}/{path}".lower()
         require(DOCUMENT.match(key.removeprefix("document:")), "path", "A document is named by its repository and path: letters, digits, _ - . / and @")
         links: dict[str, dict] = {}
+        claims: dict[str, list[dict]] = {}
         for d in p.get("describes") or []:
-            require(isinstance(d, dict) and d.get("key"), "describes", "describes is a list of {key, section, says}")
+            require(isinstance(d, dict) and d.get("key"), "describes", "describes is a list of {key, section, says, kind, severity}")
             target = self.resolve(str(d["key"]), DESCRIBED)
             link = links.setdefault(target, {"relation": "describes", "to": target, "revision": self._required_head(target)["id"], "section": None, "says": None})
-            link["section"] = link["section"] or text(d.get("section"), "section", 200, optional=True)
-            said = text(d.get("says"), "says", 500, optional=True)
+            section, said = text(d.get("section"), "section", 200, optional=True), text(d.get("says"), "says", 500, optional=True)
+            claim, severity = (str(d[f]).strip().lower() if d.get(f) else None for f in ("kind", "severity"))
+            require(claim is None or claim in CLAIMS, "kind", f"A claim's kind is one of: {', '.join(CLAIMS)}")
+            require(severity is None or severity in SEVERITIES, "severity", f"severity is one of: {', '.join(SEVERITIES)}")
+            require(claim or not severity, "severity", "Only a claim with a kind has a severity")
+            require(said or not claim, "says", f"A {claim} says what it is, in one line")
+            link["section"] = link["section"] or section
             link["says"] = "; ".join(x for x in (link["says"], said) if x) or None
+            made = claims.setdefault(target, [])
+            if claim:
+                made.append({"kind": claim, "severity": severity, "section": section, "says": said})
+            elif made and made[0]["kind"] is None:  # what a page says without a kind is one claim, as it was before kinds
+                made[0] = {**made[0], "section": made[0]["section"] or section, "says": "; ".join(x for x in (made[0]["says"], said) if x) or None}
+            else:
+                made.insert(0, {"kind": None, "severity": None, "section": section, "says": said})
+        for target, made in claims.items():
+            if any(c["kind"] for c in made):  # only a link with a typed claim keeps the list, so a page without one reads as before
+                links[target]["claims"] = [c for c in made if c["kind"] or c["says"] or c["section"]]
+        from .joins import check, keep
+        joins = [check(self, j) for j in p.get("joins") or []] if not p.get("retired") else []
         retired = bool(p.get("retired"))
         body = {"key": key, "kind": "document", "title": text(p.get("title") or path.rsplit("/", 1)[-1], "title", 300),
                 "repository": repository, "path": path, "description": text(p.get("description"), "description", 4000, optional=True) or "",
@@ -405,8 +436,13 @@ class Catalog:
                 "headings": [{"text": str(h["text"])[:300], "anchor": str(h["anchor"])[:300], "level": int(h["level"])} for h in p.get("headings") or []],
                 "patterns": names(p.get("patterns"), "patterns"), "unresolved": [str(u)[:600] for u in p.get("unresolved") or []][:200],
                 "retired": retired, "tags": [], "source": p.get("source") or {},
+                **({"joins": [j["said"] for j in joins]} if joins else {}),
                 "links": [] if retired else [links[k] for k in sorted(links)]}  # a retired page describes nothing now; its history still does
-        return self._write(body)
+        with self.db.transaction():
+            written = self._write(body)
+            if joins and written["change"] != "unchanged":
+                keep(self, joins, document=(key, written["revision"]))
+        return written
 
     def apply(self, entries, merge: bool = False, withdraw: dict | None = None) -> dict:
         """Register many (kind, payload) entries in order, as an importer produces them. All of them, or none.
@@ -503,10 +539,10 @@ class Catalog:
         self.db.execute("INSERT INTO revisions (id, entry_key, body, digest, actor, recorded_at) VALUES (%s, %s, %s, %s, %s, %s)",
                         (revision, body["key"], Jsonb(body), digest, actor, at))
         with self.db.cursor() as cursor:
-            cursor.executemany("INSERT INTO revision_links (source_revision, relation, target_key, target_revision, purpose, section, says) "
-                               "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                               [(revision, link["relation"], link["to"], link["revision"], link.get("note"), link.get("section"), link.get("says"))
-                                for link in body["links"]])
+            cursor.executemany("INSERT INTO revision_links (source_revision, relation, target_key, target_revision, purpose, section, says, claims) "
+                               "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                               [(revision, link["relation"], link["to"], link["revision"], link.get("note"), link.get("section"), link.get("says"),
+                                 Jsonb(link["claims"]) if link.get("claims") else None) for link in body["links"]])
 
     # ---- reads -----------------------------------------------------------------------------------------------
     def withdraw(self, importer: str, seen: set[str], scope, tables: bool = True) -> dict:
@@ -707,7 +743,9 @@ class Catalog:
         keys = [r["key"] for r in rows]
         if layer or not retired:
             keys = [s["key"] for s in self._summaries(keys) if (not layer or s.get("layer") == layer) and (retired or not s.get("retired"))]
-        return self._summaries(keys[:limit], users=True)
+        found = self._summaries(keys[:limit], users=True)
+        traps = self._traps([s["key"] for s in found if s["kind"] in ("table", "column")])
+        return [{"traps": traps[s["key"]], **s} if traps.get(s["key"]) else s for s in found]  # a result with traps says them first
 
     def get(self, name: str) -> dict:
         """One entry in full: what it says, what it is built from, what is built from it, who uses it, and its history."""
@@ -724,6 +762,9 @@ class Catalog:
                                                                WHERE d.document_key = %s ORDER BY b.recorded_at DESC, b.id DESC""", (key,))]
             return out
         out["documents"] = self.documents(key)
+        if out["kind"] in ("table", "column"):  # what to know before querying it comes first
+            from .joins import for_entry as joins_for
+            out = {**{f: out[f] for f in ("key", "kind", "title")}, "traps": self._traps([key])[key], **out, "joins": joins_for(self, key)}
         if out["kind"] == "term":
             out["domain"] = self._linked(key, "in_domain", "up")
             out["meant_by"] = self._linked(key, "means", "down")  # the tables and columns that mean it
@@ -781,26 +822,65 @@ class Catalog:
         return self.put("column", {"table": body["table"], "name": body["name"], "references": targets}, merge=True)
 
     def _described(self, revision: str) -> list[dict]:
-        rows = self.db.execute("""SELECT l.target_key, l.target_revision, l.section, l.says, t.head_revision FROM revision_links l
+        rows = self.db.execute("""SELECT l.target_key, l.target_revision, l.section, l.says, l.claims, t.head_revision FROM revision_links l
                                   JOIN entries t ON t.key = l.target_key WHERE l.source_revision = %s AND l.relation = 'describes'
                                   ORDER BY l.section NULLS FIRST, l.target_key""", (revision,)).fetchall()
         return [{**summary, "linked_revision": r["target_revision"], "changed_since": r["target_revision"] != r["head_revision"],
-                 "section": r["section"], "says": r["says"]} for r, summary in zip(rows, self._summaries([r["target_key"] for r in rows]), strict=True)]
+                 "section": r["section"], "says": r["says"], "claims": [{"claim": c["kind"], **{f: c[f] for f in ("severity", "section", "says")}}
+                                                                        for c in r["claims"] or [] if c["kind"]]}
+                for r, summary in zip(rows, self._summaries([r["target_key"] for r in rows]), strict=True)]
 
     def documents(self, name: str) -> list[dict]:
-        """The documents that describe an entry now, with the part of the page and what it says. A column also gets
-        the documents that describe its table. `changed_since`: the entry was redefined after the page described it."""
+        """What documents say about an entry now, traps first: one row for each claim a page makes about it, with the
+        part of the page, what it says, and the claim's kind (`claim`: trap, vocab, stat or coverage; None for what a
+        page says without one) and `severity`. A column also gets what pages say about its table: every typed claim,
+        and what a page says without a kind when it says nothing of the column itself. `changed_since`: the entry was
+        redefined after the page described it."""
         key = self.resolve(name, DESCRIBED)
         body = self._required_head(key)["body"]
         through = [key] + ([body["table"]] if body["kind"] == "column" else [])
         rows = self.db.execute("""SELECT l.*, d.body ->> 'title' AS title, d.body ->> 'doc_kind' AS doc_kind FROM current_links l
                                   JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
                                   WHERE l.relation = 'describes' AND l.target_key = ANY(%s) ORDER BY l.source_key""", (through,)).fetchall()
-        found: dict[str, dict] = {}
-        for r in sorted(rows, key=lambda r: through.index(r["target_key"])):  # a page that describes the column itself is listed for that, once
-            found.setdefault(r["source_key"], {"document": r["source_key"], "title": r["title"], "doc_kind": r["doc_kind"], "section": r["section"],
-                                               "says": r["says"], "through": r["target_key"], "changed_since": r["target_revision"] != r["target_head"]})
-        return sorted(found.values(), key=lambda d: (through.index(d["through"]), d["document"]))
+        own = {r["source_key"] for r in rows if r["target_key"] == key}  # the pages that describe the entry itself
+        found = []
+        for r in rows:
+            for c in r["claims"] or [{"kind": None, "severity": None, "section": r["section"], "says": r["says"]}]:
+                if c["kind"] or r["target_key"] == key or r["source_key"] not in own:
+                    found.append({"document": r["source_key"], "title": r["title"], "doc_kind": r["doc_kind"], "section": c["section"], "says": c["says"],
+                                  "claim": c["kind"], "severity": c["severity"], "through": r["target_key"],
+                                  "changed_since": r["target_revision"] != r["target_head"]})
+        return sorted(found, key=lambda d: (*_trap_order(d), through.index(d["through"]), d["document"]))
+
+    def _traps(self, keys: list[str]) -> dict[str, list[dict]]:
+        """The traps documents record for each of these tables and columns, worst first: what looks right and is not.
+        A table gets its columns' traps too, and a column its table's, since either is what a query of it meets.
+        `on` is the entry the page said it of."""
+        if not keys:
+            return {}
+        heads = self._heads(keys)
+        table_of = {k: heads[k]["body"]["table"] for k in keys if heads[k]["body"]["kind"] == "column"}
+        tables = {k for k in keys if heads[k]["body"]["kind"] == "table"}
+        rows = self.db.execute("""SELECT l.source_key, l.target_key, l.claims, l.target_revision <> l.target_head AS changed, d.body ->> 'title' AS title,
+                                         CASE WHEN t.kind = 'column' THEN tr.body ->> 'table' END AS tbl
+                                  FROM current_links l JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
+                                  JOIN entries t ON t.key = l.target_key JOIN revisions tr ON tr.id = t.head_revision
+                                  WHERE l.relation = 'describes' AND l.claims IS NOT NULL
+                                    AND (l.target_key = ANY(%s) OR (t.kind = 'column' AND tr.body ->> 'table' = ANY(%s)))
+                                  ORDER BY l.target_key, l.source_key""", (sorted({*keys, *table_of.values()}), sorted(tables))).fetchall()
+        own: dict[str, list[dict]] = {}
+        of_columns: dict[str, list[dict]] = {}
+        for r in rows:
+            traps = [{"on": r["target_key"], "severity": c["severity"], "says": c["says"], "document": r["source_key"], "title": r["title"],
+                      "section": c["section"], "changed_since": r["changed"]} for c in r["claims"] if c["kind"] == "trap"]
+            own.setdefault(r["target_key"], []).extend(traps)
+            if r["tbl"] in tables:
+                of_columns.setdefault(r["tbl"], []).extend(traps)
+        out = {}
+        for key in keys:
+            found = own.get(key, []) + (own.get(table_of[key], []) if key in table_of else of_columns.get(key, []))
+            out[key] = sorted(found, key=lambda t: (SEVERITIES.index(t["severity"] or "medium"), t["on"] != key, t["on"], t["document"]))
+        return out
 
     def lineage(self, name: str, direction: str = "both") -> dict:
         """Upstream: what a table or column is built from. Downstream: what a change to it reaches."""

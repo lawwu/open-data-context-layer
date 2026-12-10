@@ -12,7 +12,24 @@ A page says what it describes in its frontmatter, so its body stays as it is:
           section: status-codes       # optional: a heading anchor in this page
           says: "Closed = status_code IN ('C', 'X')"   # optional, one line
         - pattern: "column:*-prod.sales.orders.amount*"   # a glob over entry keys
+        - key: table:warehouse.sales.orders_summary
+          kind: trap                  # optional: trap | vocab | stat | coverage
+          severity: high              # optional, with a kind: high | medium | low
+          says: "Looks like every order, but holds only the web channel"
+      joins:
+        - on: ["warehouse.sales.orders.status_code = warehouse.ref.status_lookup.code"]
+          match_rate: 0.97            # the share of the left side's rows that found a match
+          tenant: acme                # where it was measured
+          measured: 2026-11-02
+          query: "SELECT COUNTIF(l.code IS NOT NULL) / COUNT(*) FROM ..."
+        - on: ["warehouse.sales.orders.customer_ref = warehouse.crm.customers.id"]
+          works: false                # a join that does not work, so nobody writes it again
+          says: "customer_ref is the billing account, not the customer"
     ---
+
+A `kind` makes what the page says a typed claim. A trap is something that looks right and is not: it is shown first
+wherever the entry is read, to a person or an agent, before they write a query. A page can make several claims about
+one entry, each with its own kind, section and line. `joins` are joins someone measured (see `odcl.joins`).
 
 A page whose frontmatter another tool owns, such as a linter that allows only its own keys, can put the odcl block
 in an HTML comment instead, anywhere in the page. The comment holds what the `odcl:` key would:
@@ -181,12 +198,28 @@ def read_page(catalog: Catalog, file: Path, named_by: Path, repo_url: str | None
                 unresolved.append(pattern)
         if section and str(section) not in anchors and targets:
             unresolved.append(f"section {section} of {item.get('key') or item.get('pattern')}")
-        describes += [{"key": t, "section": str(section) if section else None, "says": str(says).strip() if says else None} for t in targets]
+        describes += [{"key": t, "section": str(section) if section else None, "says": str(says).strip() if says else None,
+                       "kind": item.get("kind"), "severity": item.get("severity")} for t in targets]
+    from .joins import pairs
+    joins = []
+    for item in block.get("joins") or []:
+        require(isinstance(item, dict), "docs", f"{file}: each join is an object with the column pairs it is `on`")
+        said = item.get("on", item.get(True))  # YAML 1.1 reads an unquoted `on` key as true
+        on = [tuple(c.lower() if c.lower().startswith("column:") else f"column:{c.lower()}" for c in pair) for pair in pairs(said)]
+        missing = sorted({c for pair in on for c in pair} - known)
+        if missing:
+            unresolved.append("join " + ", ".join(f"{left.removeprefix('column:')} = {right.removeprefix('column:')}" for left, right in on)
+                              + f" (no {', '.join(missing)})")
+            continue
+        if item.get("section") and str(item["section"]) not in anchors:
+            unresolved.append(f"section {item['section']} of join {on[0][0]}")
+        joins.append({**{k: v for k, v in item.items() if k in ("works", "match_rate", "tenant", "query", "measured", "says")},
+                      "on": [list(pair) for pair in on], "section": str(item["section"]) if item.get("section") else None})
     return {"repository": repository, "path": relative, "title": str((meta or {}).get("title") or (marks[0]["text"] if marks else file.stem)),
             "owner": str(meta["owner"]) if meta and meta.get("owner") else None, "doc_kind": str(block["kind"]) if block.get("kind") else None,
             "description": first_paragraph(body), "text": body, "headings": marks,
             "url": f"{url_base}/blob/{commit}/{relative}" if url_base and commit else url_base or None, "commit": commit,
-            "digest": hashlib.sha256(content.encode()).hexdigest(), "describes": describes, "patterns": patterns, "unresolved": unresolved}
+            "digest": hashlib.sha256(content.encode()).hexdigest(), "describes": describes, "joins": joins, "patterns": patterns, "unresolved": unresolved}
 
 
 def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = None, commit: str | None = None) -> dict:

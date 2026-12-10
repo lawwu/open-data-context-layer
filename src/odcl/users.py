@@ -3,7 +3,7 @@
 A user has a name (what revisions record as the actor) and one role:
 
   reader    reads everything
-  editor    also annotates: projects and their uses, privacy fields, created_by, references, copies, documents relied on
+  editor    also annotates: projects and their uses, privacy fields, created_by, references, joins, copies, documents relied on
   importer  also imports: whole batches (`Catalog.apply`), builds, model versions, query history, OpenLineage events
   admin     also manages users and their tokens
 
