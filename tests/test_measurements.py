@@ -84,6 +84,14 @@ def test_a_table_as_sounding_describes_it_is_a_reading_and_a_coverage_row(catalo
     assert main(["--database-url", database, "import", "--measurements", str(listing), "--source", "sounding"]) == 0
     assert capsys.readouterr().out == "1 table measured: 1 changed, 0 as before\n  not registered: t-globex.sales.orders\n"
     measured = catalog.get("t-acme.sales.orders")["measured"]
+    # `sounding export` prints a line per table and says when it harvested each: that is when the numbers were seen
+    exported = [SOUNDING | {"num_rows": 1300, "harvested_at": "2026-12-09T05:00:00+00:00"}, globex | {"harvested_at": "2026-12-09T05:00:00Z"}]
+    listing.write_text("\n".join(map(json.dumps, exported)))
+    measurements.record(catalog, tenants.read_listing(str(listing), "measurements"), "sounding")
+    tenants.record_coverage(catalog, tenants.read_listing(str(listing)))
+    readings = {r["rows"]: r["observed_at"] for r in measurements.for_entry(catalog, "t-acme.sales.orders")["history"]}
+    assert readings[1300] == "2026-12-09T05:00:00+00:00" and catalog.get("t-acme.sales.orders")["measured"]["rows"] == 1200  # an older harvest is not the newest reading
+    assert tenants.for_definition(catalog, "core.sales.orders", tenant="globex")["rows"][0]["observed_at"] == "2026-12-09T05:00:00+00:00"
     assert (measured["rows"], measured["bytes"], measured["partitions"], measured["storage"]["total_physical"], measured["source"]) == (
         1200, 3_400_000_000, 730, 900_000_000, "sounding")
 

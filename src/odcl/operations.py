@@ -1003,7 +1003,7 @@ def _ops() -> list[Operation]:
                    Param("quality", "data-quality results as JSON Lines: entry, test, status, failures, observed_at, run, kind, message", metavar="FILE"),
                    Param("dbt_tests", "dbt test results: a target folder with run_results.json and manifest.json", metavar="PATH"),
                    Param("measurements", "readings of tables as JSON: table, rows, bytes, modified, partitions, expires, observed_at; or tables as "
-                                         "`sounding describe` prints them", metavar="FILE"),
+                                         "`sounding export` prints them", metavar="FILE"),
                    Param("source", "with --quality or --measurements: where they come from, such as great_expectations or sounding "
                                    "(default: quality, measurements)"),
                    Param("coverage", "which tenants have a definition's table, as a JSON list or JSON Lines, one copy each: table, rows, first, last, "

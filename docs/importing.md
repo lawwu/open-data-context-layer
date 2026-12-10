@@ -79,14 +79,14 @@ table:my-project.features.shift_inputs  1,204,551 rows · 3.4 GB · modified 202
 - **Unknown is not zero.** Every number is optional. A view has no row count, and a number the source did not give stays absent.
 - **History is how the table changed.** A reading is kept when it differs from the newest one for that table. One that finds the same numbers only moves `checked_at`, so importing every hour does not add a row an hour.
 - **From anything.** `--measurements FILE`, `POST /v1/measurements` (`{"source", "rows": […]}`) and `odcl.measurements.record` take one object per table, as an importer: `table`, and any of `rows`, `bytes`, `modified`, `partitions`, `expires`, `storage` (an object of byte counts) and `observed_at`. A table that is not registered is named in the result (`unresolved`) and the rest is kept.
-- **From Sounding.** A table as `sounding describe` prints it is read as it is (`fqn`, `num_rows`, `num_bytes`, `num_partitions`, `storage`), so a harvest someone already has fills this in without a call to BigQuery:
+- **From Sounding.** A table as `sounding export` prints it is read as it is (`fqn`, `num_rows`, `num_bytes`, `num_partitions`, `storage`), so a harvest someone already has fills this in without a call to BigQuery:
 
   ```sh
-  sounding show sales | awk '{print $NF}' | xargs -n1 sounding describe > described.json
-  uv run odcl import --measurements described.json --source sounding
+  sounding export sales > tables.jsonl
+  uv run odcl import --measurements tables.jsonl --source sounding
   ```
 
-  The file is one JSON object after another; a JSON list and JSON Lines are read too. Sounding does not print when it harvested a table, so the reading is dated when it is imported.
+  The reading is dated when Sounding harvested the table (`harvested_at`). `sounding export` needs a Sounding newer than 0.9.0; with an older one, print each table with `sounding describe` into one file, which is read the same way (JSON objects one after another, a JSON list and JSON Lines all are) and dated when it is imported.
 
 ## Importing from PostgreSQL
 
@@ -261,12 +261,12 @@ uv run odcl import --coverage pay_lines.jsonl --definition core.hr.pay_lines --r
 - **Where a row belongs.** `table` is the copy's path; its definition is the one whose pattern matches it, and its tenant what the pattern's `{tenant}` part gives. A row can name either itself (`definition`, `tenant`), and `--definition` names the definition for every row. A row whose definition or tenant cannot be told is reported as `unresolved` and the rest is kept.
 - **What a row holds.** `rows`, `first` and `last` (the dates the data spans), `columns` (names) and `observed_at` are all optional: a row with none of them still says the tenant has the table. A row replaces what was kept for that definition and tenant.
 - **`--replace`** makes the listing everything there is for the definitions it names: tenants it leaves out are removed. Without it, tenants are only added and updated.
-- **From a Sounding harvest.** A table as `sounding describe` prints it is a row as it is: `fqn` is the copy's path, `num_rows` its rows and `columns` its columns, nested ones by dotted path. So the copies a harvest already holds become the listing, with no query and no call to BigQuery:
+- **From a Sounding harvest.** A table as `sounding export` prints it is a row as it is: `fqn` is the copy's path, `num_rows` its rows, `columns` its columns (nested ones by dotted path) and `harvested_at` when it was observed. So the copies a harvest already holds become the listing, with no query and no call to BigQuery:
 
   ```sh
-  sounding show hr.pay_lines | awk '{print $NF}' | xargs -n1 sounding describe > copies.json
-  uv run odcl import --coverage copies.json
+  sounding export hr.pay_lines > copies.jsonl
+  uv run odcl import --coverage copies.jsonl
   ```
 
-  It gives no `first` and `last`: no free call says which dates a table's data spans. `sounding describe` runs once per table, so a few thousand copies take some minutes.
+  It gives no `first` and `last`: no free call says which dates a table's data spans. `sounding export` needs a Sounding newer than 0.9.0.
 - **Where the listing comes from.** Any query that lists the copies will do, such as one over each project's `INFORMATION_SCHEMA.TABLES` and `COLUMNS`, or a deployment tool's inventory. odcl reads the file and never queries the tenants' data itself. `POST /v1/coverage` (`{"rows": […], "definition", "replace"}`) and `odcl.tenants.record_coverage` take the same rows, as an importer.
