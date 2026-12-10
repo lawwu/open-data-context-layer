@@ -6,8 +6,8 @@ Every `odcl` command, and how each one reaches the catalog.
 
 | Command | Answers |
 |---|---|
-| `odcl find WORDS [--kind] [--layer] [--retired]` | What data is there for this? |
-| `odcl show KEY` | Everything about one entry, with its history |
+| `odcl find WORDS [--kind] [--layer] [--retired] [--tenant T] [--copies]` | What data is there for this? A definition stands for its copies |
+| `odcl show KEY [--tenant T]` | Everything about one entry, with its history; a definition read for one tenant with `--tenant` |
 | `odcl lineage KEY` | What is it built from, and what is built from it? |
 | `odcl diff KEY [--since REV\|TIME] [--until REV\|TIME]` | What changed, and does it break what uses it? |
 | `odcl import --quality FILE.jsonl` or `--dbt-tests TARGET`; `odcl quality KEY [--at TIME]` | Was it passing its tests, now or then? |
@@ -31,10 +31,12 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl import --sql-definitions FILE.jsonl` | Read tables and the SELECT that builds each, from any source |
 | `odcl created-by TABLE SCRIPT\|NOTEBOOK\|URL [--command] [--note]` | Say what created a table or file |
 | `odcl references COLUMN TARGET...` | Say which column a column's values are drawn from (a foreign key) |
-| `odcl joins list KEY` | The joins someone measured on a table or through a column, those that do not work first |
+| `odcl joins list KEY [--tenant T]` | The joins someone measured on a table or through a column, those that do not work first |
 | `odcl joins record LEFT=RIGHT... [--fails] [--rate] [--tenant] [--query] [--measured] [--says]` | Record a join someone measured, or one that does not work |
 | `odcl joins retract JOIN` | Take back a join recorded by hand |
-| `odcl instances DEFINITION PATTERN...` | Say which tables are copies of a definition, so lineage and users go through them |
+| `odcl instances DEFINITION PATTERN...` | Say which tables are copies of a definition (`'t-{tenant}.hr.pay_lines'` names each copy's tenant), so lineage, users and what the definition says go through them |
+| `odcl tenants DEFINITION [--tenant T] [--limit N]` | Which tenants have a definition's table, what differs between them summed up, then each tenant |
+| `odcl import --coverage FILE [--definition TABLE] [--replace]` | Read which tenants have a definition's table, with rows, dates and columns, without registering each copy |
 | `odcl privacy set KEY... [--pii] [--data-category] [--retention] [--scrubbing]` | Say which data is personal, how it is scrubbed and kept |
 | `odcl privacy export [--pii-only] [--table T]` | Every column with its privacy fields, as CSV |
 | `odcl discover vertex-runs --project P` | Which pipeline runs have a model version recorded? |
@@ -48,7 +50,7 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl import --openlineage FILE` | Read OpenLineage events: runs and the lineage they establish |
 | `odcl import --docs PATH... [--repo-url URL] [--commit SHA] [--dry-run]` | Read Markdown pages that describe catalog entries, or say what reading them would change |
 | `odcl import --docs PATH... --install-hook [--branch NAME]` | Write a git hook that imports the pages after each pull |
-| `odcl docs KEY` | Which documents describe this entry? |
+| `odcl docs KEY [--tenant T]` | Which documents describe this entry? |
 | `odcl serve [--accept-lineage] [--require-sign-in]` | Serve the catalog over HTTP, with a web page to browse it |
 | `odcl mcp [--allow-writes] [--server URL]` | Serve all of this to an assistant |
 | `odcl users list\|add\|set\|token\|tokens\|revoke\|whoami` | Who may read and write, and their API tokens |

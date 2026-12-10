@@ -149,6 +149,69 @@ function claimBadge(claim, severity) {
   return h("span", { class: cls, title: claim === "trap" ? `A trap: looks right and is not (${level})` : `A ${claim} claim` }, claim === "trap" ? `△ trap · ${level}` : claim + (level ? ` · ${level}` : ""));
 }
 
+// ---- one definition, many tenants -----------------------------------------------------------------------------
+// A fact can be of one tenant, of several rolled up, or a copy's from its definition. A definition stands for its copies.
+function tenantNote(item) {
+  const names = item.count ? `${item.tenants.join(", ")}${item.count > item.tenants.length ? ", …" : ""}` : null;
+  return [
+    item.count ? h("span", { class: "badge", title: names }, item.count === 1 ? `tenant ${names}` : `${item.count.toLocaleString()} tenants`) : null,
+    item.tenant ? h("span", { class: "badge", title: "Holds for this tenant" }, `tenant ${item.tenant}`) : null,
+    item.from_definition ? h("span", { class: "badge", title: "Said of the definition this is a copy of" }, "from the definition") : null,
+  ].filter(Boolean).map((badge) => [" ", badge]);
+}
+
+function standsNote(r) {
+  if (typeof r.tenants === "number") {
+    return h("span", { class: "muted" }, ` · in ${plural(r.tenants, "tenant")}`, r.at_tenant ? ` (${r.at_tenant.tenant}: ${r.at_tenant.path || "listed"})` : "");
+  }
+  return r.definition ? h("span", { class: "muted" }, " · copy of ", entryLink(r.definition), r.tenant ? ` for ${r.tenant}` : "") : null;
+}
+
+function tenantHref(key, tenant) {
+  return `${entryHref(key)}?tenant=${enc(tenant)}`;
+}
+
+function rollupRows(entry) {
+  const t = entry.tenants, differences = (t.schema || {}).differences || [];
+  return table(["", "What differs by tenant", "Tenants"], [
+    ...(t.rollups || []).map((r) => [r.claim === "join" ? h("span", { class: "status claim" }, r.fails ? "△ join" : "join") : claimBadge(r.claim, r.severity),
+      [r.says, r.claim === "join" ? h("div", { class: "muted" }, joinColumns(r.join)) : r.on !== entry.key && r.claim !== "coverage" ? h("div", { class: "muted" }, "About ", entryLink(r.on, r.on.split(".").pop())) : null],
+      h("span", { class: "muted" }, `${r.tenants.join(", ")}${r.count > r.tenants.length ? ", …" : ""}`)]),
+    ...differences.map((d) => [h("span", { class: "status warning" }, "△ schema"), d.says, h("span", { class: "muted" }, `${d.tenants.join(", ")}${d.count > d.tenants.length ? ", …" : ""}`)]),
+  ], "Nothing is recorded that differs by tenant.");
+}
+
+// A definition's tenants: the roll-ups first, then each tenant on request.
+function tenantsSection(entry) {
+  const t = entry.tenants;
+  if (!t || t.rollups === undefined) return null;
+  const covered = t.coverage, rows = h("div", {});
+  const load = async (event) => {
+    if (!event.target.open || rows.childNodes.length) return;
+    rows.replaceChildren(h("p", { class: "muted" }, "Loading…"));
+    try {
+      const found = await api(`/v1/entries/${enc(entry.key)}/tenants?limit=200`);
+      rows.replaceChildren(table(["Tenant", "Table", "Rows", "Data", "Differs", "Of this tenant"], found.rows.map((r) => [
+        r.tenant ? h("a", { href: tenantHref(entry.key, r.tenant), title: `Read ${short(entry.key)} for ${r.tenant}` }, r.tenant) : h("span", { class: "muted" }, "not named"),
+        r.copy ? entryLink(r.copy, r.path) : r.path ? h("code", { class: "muted", title: "Listed, not registered" }, r.path) : "",
+        r.rows === null ? "" : r.rows.toLocaleString(), [r.first, r.last].filter(Boolean).join(" to "),
+        [r.missing_columns.length ? h("div", {}, "lacks ", r.missing_columns.join(", ")) : null, r.extra_columns.length ? h("div", {}, "adds ", r.extra_columns.join(", ")) : null],
+        [r.claims.map((c) => h("div", {}, claimBadge(c.claim, c.severity), " ", c.says)),
+          r.joins.map((j) => h("div", {}, h("span", { class: j.works ? "status good" : "status critical" }, j.works ? "join works" : "join does not work"), " ",
+            j.match_rate === null ? "" : `${percent(j.match_rate)} matched`))]])),
+        found.more ? h("p", { class: "muted" }, `The first ${found.rows.length} of them, those with something to say first. odcl tenants ${short(entry.key)} --limit N lists more.`) : null);
+    } catch (error) {
+      rows.replaceChildren(h("p", { class: "muted" }, error.message));
+    }
+  };
+  return [h("h2", { id: "tenants" }, `Tenants (${t.tenants.toLocaleString()})`),
+    h("p", { class: "muted" }, `One definition, deployed in ${plural(t.tenants, "tenant")}; ${plural(t.registered, "copy", "copies")} registered`,
+      covered && covered.rows !== null ? `; ${covered.rows.toLocaleString()} rows in all` : "", covered && covered.first ? `; data from ${covered.first} to ${covered.last || "now"}` : "",
+      ". What holds for every tenant is on this page; what differs is summed up here."),
+    rollupRows(entry),
+    h("details", { ontoggle: load }, h("summary", {}, "Each tenant"), rows)];
+}
+
 function sourceOf(item) {
   return item.document ? [entryLink(item.document, item.title || short(item.document)), item.section ? [" ", h("code", { class: "muted" }, `#${item.section}`)] : null] : null;
 }
@@ -164,11 +227,11 @@ function knownTraps(entry) {
   return h("section", { class: "traps", "aria-label": "Known traps" },
     h("h2", {}, `Known traps (${traps.length + failing.length})`),
     h("ul", {}, traps.map((t) => h("li", {},
-      h("div", {}, claimBadge("trap", t.severity), " ", h("span", { class: "says" }, t.says)),
-      h("div", { class: "muted" }, t.on !== entry.key ? [t.on.startsWith("table:") ? "About its table " : "About ", entryLink(t.on, t.on.startsWith("table:") ? undefined : t.on.split(".").pop()), " · "] : null,
+      h("div", {}, claimBadge("trap", t.severity), " ", h("span", { class: "says" }, t.says), tenantNote(t)),
+      h("div", { class: "muted" }, t.on !== entry.key ? [t.on.startsWith("table:") && !t.from_definition ? "About its table " : "About ", entryLink(t.on, t.on.startsWith("table:") || t.from_definition ? undefined : t.on.split(".").pop()), " · "] : null,
         sourceOf(t), t.changed_since ? [" ", h("span", { class: "status warning", title: "Redefined after the page said this" }, "△ redefined since")] : null))),
     failing.map((j) => h("li", {},
-      h("div", {}, h("span", { class: "status critical" }, "△ join does not work"), " ", h("span", { class: "says" }, joinColumns(j.on))),
+      h("div", {}, h("span", { class: "status critical" }, "△ join does not work"), " ", h("span", { class: "says" }, joinColumns(j.on)), tenantNote({ from_definition: j.from_definition })),
       h("div", { class: "muted" }, j.says ? [j.says, " · "] : null, j.match_rate !== null ? `${percent(j.match_rate)} matched · ` : null, sourceOf(j) || `recorded by ${j.recorded_by}`)))));
 }
 
@@ -177,13 +240,13 @@ function percent(rate) {
 }
 
 function joinRows(joins) {
-  return table(["Join on", "Outcome", "Matched", "Tenant", "Measured", "Source"], joins.map((j) => [
+  return table(["Join on", "Outcome", "Matched", "Tenant", "Measured", "", "Source"], joins.map((j) => [
     [joinColumns(j.on), j.says ? h("div", { class: "muted" }, j.says) : null,
       j.query ? h("details", {}, h("summary", { class: "muted" }, "Query"), h("pre", { class: "mono" }, j.query)) : null],
     [j.works ? h("span", { class: "status good" }, "works") : h("span", { class: "status critical" }, "does not work"),
       j.changed_since ? [" ", h("span", { class: "status warning", title: "A column of the join was redefined after it was recorded" }, "△ redefined since")] : null],
     j.match_rate === null || j.match_rate === undefined ? "" : h("span", { title: "The share of the left side's rows that found a match" }, percent(j.match_rate)),
-    j.tenant || "", j.measured ? h("span", { class: "nowrap" }, j.measured) : "", sourceOf(j) || (j.recorded_by ? h("span", { class: "muted" }, `${j.recorded_by} · join ${j.id}`) : j.section ? h("code", { class: "muted" }, `#${j.section}`) : "")]));
+    j.tenant || "", j.measured ? h("span", { class: "nowrap" }, j.measured) : "", [tenantNote({ from_definition: j.from_definition })], sourceOf(j) || (j.recorded_by ? h("span", { class: "muted" }, `${j.recorded_by} · join ${j.id}`) : j.section ? h("code", { class: "muted" }, `#${j.section}`) : "")]));
 }
 
 function joinsSection(entry) {
@@ -530,14 +593,18 @@ async function searchPage(params) {
     results.length ? h("ul", { class: "results" }, results.map((r) => h("li", {},
       h("div", {}, kindBadge(r.kind), " ", h("a", { class: "title", href: entryHref(r.key) }, r.title),
         r.layer ? h("span", { class: "muted" }, ` · ${r.layer}`) : null, r.dtype ? h("span", { class: "muted" }, ` · ${r.dtype}`) : null,
-        r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, r.retired ? [" ", retiredBadge()] : null),
-      (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says,
+        r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, standsNote(r), r.retired ? [" ", retiredBadge()] : null),
+      (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t),
         t.on !== r.key ? h("span", { class: "muted" }, ` · about ${t.on.split(".").pop()}`) : null)),
       r.description ? h("p", {}, r.description) : null))) : h("p", { class: "muted" }, "Nothing matches every word."));
 }
 
-async function entryPage(key) {
-  const entry = await api(`/v1/entries/${enc(key)}`);
+async function entryPage(key, params = new URLSearchParams()) {
+  const tenant = params.get("tenant") || "";
+  const entry = await api(`/v1/entries/${enc(key)}${tenant ? `?tenant=${enc(tenant)}` : ""}`);
+  const taken = new Set((entry.from_definition || {}).fields || []);  // what a copy has from its definition
+  const fromDefinition = (field, value) => value === null || value === undefined ? null : taken.has(field) ? [value, tenantNote({ from_definition: true })] : value;
+  const at = entry.at_tenant;
   remember(entry);
   if (entry.kind === "document") return documentPage(entry);
   const isModel = entry.kind === "project" && entry.model_versions.length > 0;
@@ -546,6 +613,11 @@ async function entryPage(key) {
     h("h1", {}, entry.title),
     entry.retired ? h("div", { class: "missing" }, `△ No longer at its source: ${entry.retired_by || "its importer"} did not find it at its last import. What it was is kept in its history.`) : null,
     entry.description ? h("p", { class: "sub" }, entry.description) : h("p", { class: "sub muted" }, "No description yet."),
+    at ? h("div", { class: "missing" }, `Read for tenant ${at.tenant}: what holds for every tenant, and what holds for this one. `,
+      at.copy ? ["Its table is ", entryLink(at.copy, at.path), ". "] : at.path ? ["Its table is ", h("code", {}, at.path), ", listed and not registered. "] : null,
+      at.rows !== null && at.rows !== undefined ? `${at.rows.toLocaleString()} rows${at.first ? `, ${at.first} to ${at.last || "now"}` : ""}. ` : null,
+      at.missing_columns.length ? `It lacks ${at.missing_columns.join(", ")}. ` : null, at.extra_columns.length ? `It adds ${at.extra_columns.join(", ")}. ` : null,
+      h("a", { href: entryHref(entry.key) }, "Read for every tenant")) : null,
     knownTraps(entry),
     h("div", { class: "card", id: "entry-facts" }, facts([
       ["Key", h("code", {}, entry.key)],
@@ -559,13 +631,15 @@ async function entryPage(key) {
       ["Foreign keys", (entry.foreign_keys || []).length ? entry.foreign_keys.map((f, n) => [n ? "; " : "", entryLink(f.column, f.column.split(".").pop()), " → ", entryLink(f.references, f.references.replace(/^column:/, ""))]) : null],
       ["Referenced by", (entry.referenced_by || []).length ? entry.referenced_by.map((d, n) => [n ? ", " : "", entryLink(d.key || d.column, (d.title || d.column).replace(/^column:/, ""))]) : null],
       ["Copy of", (entry.copy_of || []).length ? entry.copy_of.map((d, n) => [n ? ", " : "", entryLink(d.key, d.title)]) : null],
+      ["Tenant", typeof entry.tenant === "string" ? entry.tenant : null],
       ["Copies", (entry.instances || []).length ? [entry.instances.map((p, n) => [n ? ", " : "", h("code", {}, p)]),
-        ` match ${(entry.copies || []).length}: `, (entry.copies || []).map((d, n) => [n ? ", " : "", entryLink(d.key, d.title)])] : null],
+        ` match ${(entry.copies || []).length}: `, (entry.copies || []).slice(0, 12).map((d, n) => [n ? ", " : "", entryLink(d.key, d.title)]),
+        (entry.copies || []).length > 12 ? h("span", { class: "muted" }, ` and ${(entry.copies.length - 12).toLocaleString()} more`) : null] : null],
       ["Also called", (entry.synonyms || []).join(", ") || null],
-      ["Means", (entry.terms || []).length ? entry.terms.map((t, n) => [n ? ", " : "", entryLink(t.key, t.title)]) : null],
+      ["Means", (entry.terms || []).length ? entry.terms.map((t, n) => [n ? ", " : "", entryLink(t.key, t.title), tenantNote(t)]) : null],
       ["Domain", (entry.domain || []).length ? entry.domain.map((d) => entryLink(d.key, d.title)) : null],
-      ["Personal data", entry.pii === true ? "yes" : entry.pii === false ? "no" : null], ["Scrubbing", entry.scrubbing],
-      ["Data category", entry.data_category], ["Retention", entry.retention],
+      ["Personal data", fromDefinition("pii", entry.pii === true ? "yes" : entry.pii === false ? "no" : null)], ["Scrubbing", fromDefinition("scrubbing", entry.scrubbing)],
+      ["Data category", fromDefinition("data_category", entry.data_category)], ["Retention", fromDefinition("retention", entry.retention)],
       ["Revision", [`${entry.revision} by ${entry.registered_by}, `, when(entry.at)]],
       ["Sources", sources(entry.source)],
     ])),
@@ -587,6 +661,7 @@ async function entryPage(key) {
       table(["Entry", "Kind", "For", ""], entry.uses.map((u) => [entryLink(u.key, u.title), kindBadge(u.kind), u.purpose || "", u.changed_since ? changedBadge(u.severity) : ""]),
         "This project has recorded no use of data yet."));
   } else {
+    parts.push(tenantsSection(entry));
     const lineage = await api(`/v1/entries/${enc(entry.key)}/lineage?direction=both`);
     if (lineage.system === "bigquery") {
       parts.find((part) => part && part.id === "entry-facts").append(h("div", { class: "console-row" }, consoleLink(gcp.table(entry.kind === "column" ? entry.table : entry.key), "Open in BigQuery")));
@@ -665,9 +740,9 @@ function documentedIn(entry) {
     docs.length ? h("ul", { class: "results" }, docs.map((d) => h("li", {},
       h("div", {}, kindBadge("document"), " ", entryLink(d.document, d.title || short(d.document)), d.doc_kind ? h("span", { class: "muted" }, ` · ${d.doc_kind}`) : null,
         d.section ? h("span", { class: "muted" }, " · ", h("code", {}, `#${d.section}`)) : null,
-        d.through !== entry.key ? h("span", { class: "muted" }, " · about its table ", entryLink(d.through)) : null,
+        d.through !== entry.key ? h("span", { class: "muted" }, d.from_definition ? " · about " : d.tenant && d.through.startsWith(entry.kind) ? " · about its copy " : " · about its table ", entryLink(d.through)) : null,
         d.changed_since ? [" ", h("span", { class: "status warning", title: "Redefined after the page described it" }, "△ redefined since the page described it")] : null),
-      d.says || d.claim ? h("p", {}, claimBadge(d.claim, d.severity), d.claim ? " " : null, d.says) : null)))
+      d.says || d.claim ? h("p", {}, claimBadge(d.claim, d.severity), d.claim ? " " : null, d.says, tenantNote(d)) : null)))
       : h("p", { class: "muted" }, "No document describes this yet."));
 }
 
@@ -718,7 +793,7 @@ function documentPage(d) {
     d.describes.length ? [...bySection.entries()].map(([section, links]) => h("div", {},
       h("h3", {}, section ? h("code", {}, `#${section}`) : "The whole page"),
       table(["Entry", "Kind", "Says", ""], links.map((l) => [entryLink(l.key, l.title), kindBadge(l.kind),
-        (l.claims || []).length ? l.claims.map((c) => h("div", {}, claimBadge(c.claim, c.severity), " ", c.says || "")) : l.says || "",
+        (l.claims || []).length ? l.claims.map((c) => h("div", {}, claimBadge(c.claim, c.severity), " ", c.says || "", tenantNote(c))) : l.says || "",
         l.changed_since ? changedBadge() : ""]))))
       : h("p", { class: "muted" }, d.retired ? "Nothing now." : "Nothing in the catalog yet."),
     (d.joins || []).length ? [h("h2", {}, `Joins (${d.joins.length})`),
@@ -751,7 +826,7 @@ function qualityBadge(status) {
 function qualityTable(results, key) {
   return table(["Test", "On", "Status", "Failing", "When", "Source"], results.map((r) => [
     r.kind && r.kind !== r.test ? [r.test, h("span", { class: "muted" }, ` · ${r.kind}`)] : r.test,
-    r.entry === key ? "this entry" : entryLink(r.entry, short(r.entry).split(".").pop()), qualityBadge(r.status),
+    [r.entry === key ? "this entry" : entryLink(r.entry, r.from_definition || r.tenant ? short(r.entry) : short(r.entry).split(".").pop()), tenantNote(r)], qualityBadge(r.status),
     r.failures ? r.failures.toLocaleString() : "", [when(r.observed_at), r.current === false ? h("div", { class: "muted" }, "before its latest revision") : null],
     r.source]));
 }
@@ -939,14 +1014,14 @@ async function tablesPage(params) {
     location.hash = `#/tables${q.toString() ? `?${q}` : ""}`;
   };
   render(h("h1", {}, "Tables"),
-    h("p", { class: "sub" }, "Every table the importers and people have registered. Find a column by searching, or from its table."),
+    h("p", { class: "sub" }, "Every table the importers and people have registered. A definition stands for its copies in each tenant. Find a column by searching, or from its table."),
     h("div", { class: "controls" }, select("Layer", layer, choices("layer"), (v) => go({ layer: v })),
       select("System", system, choices("system"), (v) => go({ system: v })),
       select("Order", sort, [["", "by name"], ["reads", "most read first"]], (v) => go({ sort: v })), h("span", { class: "muted" }, plural(shown.length, "table"))),
     shown.length ? h("table", {},
       h("thead", {}, h("tr", {}, ["Table", "Layer", "System", "Columns", "Used by", "Reads (30d)", "Changed"].map((x, i) => h("th", { scope: "col", class: i >= 3 && i <= 5 ? "num" : null }, x)))),
       h("tbody", {}, shown.map((t) => h("tr", {},
-        h("td", {}, entryLink(t.key, t.title), t.description ? h("div", { class: "muted" }, t.description.length > 140 ? `${t.description.slice(0, 140)}…` : t.description) : null),
+        h("td", {}, entryLink(t.key, t.title), standsNote(t), t.description ? h("div", { class: "muted" }, t.description.length > 140 ? `${t.description.slice(0, 140)}…` : t.description) : null),
         h("td", {}, t.layer || ""), h("td", {}, t.system || ""), h("td", { class: "num" }, String(t.columns)),
         h("td", { class: "num" }, t.used_by ? plural(t.used_by, "project") : "—"), h("td", { class: "num" }, t.reads ? t.reads.toLocaleString() : "—"),
         h("td", {}, when(t.changed))))))
@@ -1238,7 +1313,8 @@ const palette = (() => {
     pane.replaceChildren(
       h("div", {}, kindBadge(r.kind), r.retired ? [" ", retiredBadge()] : null),
       h("p", { class: `palette-title${lineage ? " mono" : ""}` }, lineage ? short(r.key) : r.title),
-      (r.traps || []).slice(0, 3).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says)),
+      (r.traps || []).slice(0, 3).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t))),
+      standsNote(r) ? h("p", { class: "muted" }, standsNote(r)) : null,
       r.description ? h("p", { class: "palette-description" }, r.description) : null, facts,
       h("div", { class: "palette-actions" },
         h("a", { href: entryHref(r.key) }, "Open"), lineage ? h("a", { href: `#/lineage/${enc(r.key)}` }, "Explore lineage") : null,
@@ -1353,7 +1429,7 @@ async function route() {
   const pages = {
     "": () => overviewPage(),
     search: () => searchPage(params),
-    entry: () => entryPage(parts[1]),
+    entry: () => entryPage(parts[1], params),
     lineage: () => explorerPage(parts[1], params),
     model: () => modelPage(parts[1], parts[2]),
     dataset: () => datasetPage(parts.slice(1).join("/")),

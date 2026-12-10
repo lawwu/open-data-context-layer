@@ -106,6 +106,12 @@ odcl:
     - key: column:warehouse.hr.pay_codes.code
       kind: trap
       says: "Codes are reused across tenants"
+    - key: table:warehouse.hr.pay_lines
+      kind: stat
+      tenant: acme                # holds for this tenant only
+      measure: rebuild match rate # optional: what was measured, so tenants' numbers roll up together
+      value: 97.4%                # optional: the number, when the sentence has none or has several
+      says: "Rebuild matches the paid total in 97.4% of day-codes"
 ```
 
 | Kind | What it says |
@@ -118,7 +124,8 @@ odcl:
 - **Traps come first.** A table's or column's page opens with a "Known traps" panel. `odcl find` and `find_data` put a result's `traps` before everything else it says. `odcl show` and `get_entry` do the same. `odcl docs` and `documents_for` list one row per claim, traps first and the worst first. So a person or an agent meets the trap before writing the query.
 - **Who a trap reaches.** A column also gets its table's traps, and a table its columns', since either is what a query of it meets. Each trap names the entry the page said it of (`on`).
 - **Several claims about one entry.** Each typed item is its own claim, with its own section and line. Items without a `kind` are still read together as one, as before.
-- **What is checked.** A `kind` or `severity` that is not one of those, a severity without a kind, or a typed claim that says nothing is refused, and nothing of that import is written.
+- **A claim about one tenant.** `tenant` on a typed claim says it holds for that tenant. Said of a [definition](importing.md#copies-of-one-definition), it reaches that tenant's copy and no other, and the definition sums such claims up across tenants ("at 2 tenants: …", "match rate 65%–96% at 6 tenants (median 93%)") rather than listing each. A `stat` rolls up by its `measure`, else by its sentence with the number taken out; its number is `value`, else the one number in `says`.
+- **What is checked.** A `kind` or `severity` that is not one of those, a severity or a `tenant` without a kind, a `value` or `measure` on a claim that is not a `stat`, or a typed claim that says nothing is refused, and nothing of that import is written.
 - **A trap follows its page.** Edit the page and import it again to change or remove one. A trap on an entry redefined since the page said it is marked so.
 
 ### Joins with evidence
@@ -150,6 +157,7 @@ uv run odcl joins retract 7
 ```
 
 - **What a join holds.** The column pairs (every left column of one table, every right column of another, or of the same one), whether it works, the match rate, the tenant, the query, the date and one line of `says`. A join that does not work says why, or the rate that shows it.
+- **Joins on a definition.** A join between [definitions](importing.md#copies-of-one-definition) is read on their copies too, marked as from the definition; one that names a `tenant` only on that tenant's copies. The definition lists the joins measured for every tenant, and sums up the rest: the range of match rates across tenants and how many it fails at. `odcl joins list KEY --tenant acme` reads a definition for one tenant.
 - **Where it shows.** On both tables and on each column of the join: a "Joins" section on the web page, `joins` in `odcl show` and `get_entry`, `odcl joins list`, `GET /v1/entries/{key}/joins` and the `joins_for` MCP tool. Joins that do not work come first, and are listed in "Known traps" as well.
 - **From a page.** A page's joins are current while that revision of the page is: edit the page and import it again to change them, and a retired page's joins are gone. A column the catalog does not have is reported as not found, like a `describes` key, and that join is left out.
 - **By hand, or by an agent.** `odcl joins record`, `POST /v1/joins` and the `record_join` MCP tool (with `--allow-writes`) keep one as an editor, measured today unless it says when. The newest of the same columns and tenant stands; `odcl joins retract` takes one back.
@@ -169,6 +177,8 @@ uv run odcl privacy export --pii-only > privacy.csv        # or --json; --table 
 
 `odcl add table|column` take the same flags. A dbt project can say them in `meta` (directly, or under `meta.privacy`) on a source, a model or a column. Imports keep what was set, including a dbt import, which says everything else about its models; what dbt's `meta` says replaces it. The web page shows them on each entry, and `GET /v1/privacy` answers what `privacy export` does.
 
+A copy of a [definition](importing.md#copies-of-one-definition) takes the privacy fields it does not say itself from the definition, column by column, so `pii` is set once and holds in every tenant. `odcl show` and the export name the fields that came that way (`from_definition`, a column of the CSV), and a copy's own value wins.
+
 **Proposing privacy fields.** `odcl privacy propose` suggests `pii` and a `data_category` for columns that say nothing about `pii` yet, from the words in each column's name, the glossary terms it means and its description, with the reason and a confidence (`high`: `email`, `date_of_birth`, `passport`; `medium`: an address, an IP, `customer_id`, or `name` on a table of people; `low`: `name` elsewhere, or a term or description that mentions such a thing). It reads no rows, so it cannot tell a column of people's names from one of product names: that is what the review is for. Nothing is written until a person accepts:
 
 ```sh
@@ -176,4 +186,4 @@ uv run odcl privacy propose --min-confidence medium --write review.jsonl   # set
 uv run odcl privacy apply review.jsonl                                     # records the accepted lines, all or none
 ```
 
-`--all` also proposes for columns that already say, `--table` limits it to one table, and `GET /v1/privacy/proposals` returns the same. A table's page lists its columns that may hold personal data.
+Columns of a copy are left out, since they take the definition's answer; `--table` with a copy proposes for it all the same. `--all` also proposes for columns that already say, `--table` limits it to one table, and `GET /v1/privacy/proposals` returns the same. A table's page lists its columns that may hold personal data.

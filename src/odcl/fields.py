@@ -94,8 +94,10 @@ def _synonyms(catalog, kind, key, value):
 def _instances(catalog, kind, key, value):
     if value is None:
         return {}, []
+    from .tenants import TENANT
     patterns = sorted({i.lower().removeprefix("table:") for i in names(value, "instances", 50)})
-    require(all(GLOB.match(i) for i in patterns), "instances", "An instance pattern is a table path with * ? or [ ] in it, like t-*.sales.orders")
+    require(all(GLOB.match(i.replace(TENANT, "*", 1)) for i in patterns), "instances",
+            "An instance pattern is a table path with * ? or [ ] in it, like t-*.sales.orders, or with the tenant's part named once: t-{tenant}.sales.orders")
     return ({"instances": patterns} if patterns else {}), catalog._instance_links(key, patterns)
 
 
