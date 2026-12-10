@@ -117,6 +117,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--ink) 4%, transparent); }
 .missing { border-left: 3px solid var(--warning); padding: 8px 12px; background: var(--surface); margin: 6px 0; }
 
 .controls { display: flex; gap: 8px; align-items: center; margin: 0 0 12px; }
+.pager { margin-top: 12px; gap: 16px; }
 select { font: inherit; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--axis); background: var(--surface); color: var(--ink); }
 .tooltip { position: fixed; z-index: 10; max-width: 360px; background: var(--surface); color: var(--ink); border: 1px solid var(--ring); border-radius: 8px;
            padding: 8px 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); font-size: 13px; pointer-events: none; }

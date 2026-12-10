@@ -837,6 +837,12 @@ def _ops() -> list[Operation]:
                   text=lambda r, p: [f"{t['key']}" + (f"  [{t['layer']}]" if t.get("layer") else "") + f"  {_count(t['columns'], 'column')}"
                                      + (f", used by {t['used_by']}" if t.get("used_by") else "") + (f", {t['reads']} reads" if t.get("reads") else "") + _stands(t)
                                      + ("  (retired)" if t.get("retired") else "") for t in r] or ["No table is registered."]),
+        Operation("table_page", "one page of the tables, with how many there are and the layers and systems to choose from",
+                  lambda c, layer=None, system=None, retired=False, sort="key", copies=False, limit=100, offset=0:
+                  c.table_page(layer, system, bool(retired), sort, bool(copies), limit, offset),
+                  (Param("layer"), Param("system"), Param("retired", kind="bool"), Param("sort", choices=("key", "reads"), default="key"),
+                   Param("copies", kind="bool"), Param("limit", kind="int", default=100), Param("offset", kind="int", default=0)),
+                  http="GET /v1/tables/page"),
         Operation("projects", "every project, and what changed after it used it", lambda c: c.projects(), cli="projects", http="GET /v1/projects",
                   text=lambda r, p: [f"{x['key']}  uses {x['uses']}" + (f", {x['changed_since_used']} changed since" if x["changed_since_used"] else "")
                                      + (f", {_count(x['model_versions'], 'model version')} (latest {x['latest_version']})" if x["model_versions"] else "")

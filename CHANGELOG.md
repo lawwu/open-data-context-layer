@@ -7,6 +7,20 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+Run `odcl migrate` after upgrading (migration 0020).
+
+- Faster with a large catalog. Measured with 10,000 tables, 100,000 columns and 200,000 query jobs:
+  - The overview and the projects list answer in about 0.7 s, from about 7 s: the order of all revisions has an index.
+  - The web page's tables list shows 100 tables a page, with Previous and Next, and answers in about 0.2 s, from 8 s.
+    It reads `GET /v1/tables/page?layer=&system=&sort=&limit=&offset=` (`Catalog.table_page`), which answers
+    `{tables, total, layers, systems}` and counts only the tables on the page. `GET /v1/tables` and `odcl tables`
+    still answer every table.
+  - A table's page answers in about 0.1 s, from 1.2 s: the tables read with it are found from its own jobs.
+  - Search and "most read first" rank by reads kept per table and day (`table_reads`), filled by the migration and
+    kept current by `odcl sync bigquery-jobs`.
+- Changed: reads are counted by whole UTC days. "The last 30 days" is today and the 30 days before it, where it was
+  the last 720 hours, and a script that runs past midnight UTC counts on both days.
+
 ## 0.6.0 (2026-12-10)
 
 Run `odcl migrate` after upgrading (migration 0019).

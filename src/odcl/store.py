@@ -771,11 +771,11 @@ class Catalog:
                 LEFT JOIN entries d ON h.kind = 'column' AND d.key = ('column:' || substr(c.definition, 7) || '.' || h.name) COLLATE "C")
                 SELECT shown AS key, max(rank) AS rank FROM placed GROUP BY shown ORDER BY max(rank) DESC, shown LIMIT 2000""", said).fetchall()
         if words:
-            from .popularity import boost, reads  # a match on a much-read table (or a column of one) ranks a little higher
+            from .popularity import boost, counts  # a match on a much-read table (or a column of one) ranks a little higher
             tables = {r["key"]: (r["key"] if r["key"].startswith("table:") else
                                  "table:" + r["key"][7:].rsplit(".", 1)[0] if r["key"].startswith("column:") else None) for r in rows}
-            used = reads(self, sorted({t for t in tables.values() if t}))
-            rows = sorted(rows, key=lambda r: (-r["rank"] * boost((used.get(tables[r["key"]]) or {}).get("reads", 0)), r["key"]))
+            used = counts(self, sorted({t for t in tables.values() if t}))
+            rows = sorted(rows, key=lambda r: (-r["rank"] * boost(used.get(tables[r["key"]], 0)), r["key"]))
         keys = [r["key"] for r in rows]
         if layer or not retired:
             keys = [s["key"] for s in self._summaries(keys) if (not layer or s.get("layer") == layer) and (retired or not s.get("retired"))]
@@ -1152,25 +1152,41 @@ class Catalog:
         query jobs read it in the last 30 days (`reads`), and `sort="reads"` puts the most read first. A definition stands
         for its copies and says how many tenants have it (`tenants`); a copy is listed only when a project used it, or
         with `copies`, and names its `definition` and `tenant`."""
+        return self.table_page(layer, system, retired, sort, copies, limit=None)["tables"]
+
+    def table_page(self, layer: str | None = None, system: str | None = None, retired: bool = False, sort: str = "key", copies: bool = False,
+                   limit: int | None = 100, offset: int = 0) -> dict:
+        """`limit` of the tables `tables` lists, from the `offset`th on: {tables, total, layers, systems}. `total` is how
+        many match, and `layers` and `systems` are the ones there are to choose from, whatever was chosen. Only the
+        tables on the page are counted and summarised, so a page of a large catalog costs what a page of a small one does."""
         require(sort in ("key", "reads"), "sort", "sort is key or reads")
-        rows = self.db.execute(f"""
-            SELECT e.key, r.recorded_at, coalesce(c.n, 0) AS columns
-            FROM entries e JOIN revisions r ON r.id = e.head_revision
-            LEFT JOIN (SELECT cr.body ->> 'table' AS tbl, count(*) AS n FROM entries c JOIN revisions cr ON cr.id = c.head_revision
-                       WHERE c.kind = 'column' AND cr.body ->> 'kind' = 'column' AND NOT {retired_sql('cr')} GROUP BY 1) c ON c.tbl = e.key
-            WHERE e.kind = 'table' AND (%(layer)s::text IS NULL OR r.body ->> 'layer' = %(layer)s)
-              AND (%(system)s::text IS NULL OR r.body ->> 'system' = %(system)s) AND (%(retired)s OR NOT {retired_sql()})
-            ORDER BY e.key""", {"layer": layer, "system": system, "retired": retired}).fetchall()
+        require(limit is None or (isinstance(limit, int) and 1 <= limit <= 1000), "limit", "limit is between 1 and 1000")
+        require(isinstance(offset, int) and offset >= 0, "offset", "offset is 0 or more")
         from . import tenants as of_tenants
-        from .popularity import reads
-        hidden = set() if copies else of_tenants.hidden_copies(self)
-        rows = [r for r in rows if r["key"] not in hidden]
-        used = reads(self, [r["key"] for r in rows])
-        out = [{**summary, "columns": r["columns"], "changed": stamp(r["recorded_at"]), "reads": used[r["key"]]["reads"]}
-               for r, summary in zip(rows, self._summaries([r["key"] for r in rows], users=True), strict=True)]
         from .measurements import annotate
-        out = annotate(self, of_tenants.annotate(self, out))
-        return sorted(out, key=lambda t: (-t["reads"], t["key"])) if sort == "reads" else out
+        from .popularity import counts
+        hidden = set() if copies else of_tenants.hidden_copies(self)
+        rows = [r for r in self.db.execute(f"""
+            SELECT e.key, r.recorded_at, r.body ->> 'layer' AS layer, r.body ->> 'system' AS system
+            FROM entries e JOIN revisions r ON r.id = e.head_revision
+            WHERE e.kind = 'table' AND (%(retired)s OR NOT {retired_sql()}) ORDER BY e.key""", {"retired": retired}) if r["key"] not in hidden]
+        choices = {field: sorted({r[field] for r in rows if r[field]}) for field in ("layer", "system")}
+        rows = [r for r in rows if (not layer or r["layer"] == layer) and (not system or r["system"] == system)]
+        used = None
+        if sort == "reads":  # the order needs every table's reads; by key, only the page's
+            used = counts(self, [r["key"] for r in rows])
+            rows.sort(key=lambda r: (-used[r["key"]], r["key"]))
+        total = len(rows)
+        rows = rows[offset:] if limit is None else rows[offset:offset + limit]
+        keys = [r["key"] for r in rows]
+        used = used or counts(self, keys)
+        columns = {r["tbl"]: r["n"] for r in self.db.execute(f"""
+            SELECT cr.body ->> 'table' AS tbl, count(*) AS n FROM entries c JOIN revisions cr ON cr.id = c.head_revision
+            WHERE c.kind = 'column' AND cr.body ->> 'kind' = 'column' AND NOT {retired_sql('cr')}
+              AND (%(keys)s::text[] IS NULL OR cr.body ->> 'table' = ANY(%(keys)s)) GROUP BY 1""", {"keys": None if limit is None else keys})}
+        out = [{**summary, "columns": columns.get(r["key"], 0), "changed": stamp(r["recorded_at"]), "reads": used[r["key"]]}
+               for r, summary in zip(rows, self._summaries(keys, users=True), strict=True)]
+        return {"tables": annotate(self, of_tenants.annotate(self, out)), "total": total, "layers": choices["layer"], "systems": choices["system"]}
 
     def set_terms(self, name: str, terms: list[str]) -> dict:
         """Say which glossary terms a table or column means, keeping everything else it says. No terms clears them."""

@@ -32,6 +32,7 @@ def catalog(database):
         job(c, "script_0", ["core.sales.daily_totals"], parent="script")  # a statement in a script and the script count once
         job(c, "script_1", ["core.sales.daily_totals"], parent="script")
         job(c, "old", ["core.sales.quiet"], days_ago=90)
+        popularity.refresh(c)  # as a sync of the job history does
         yield c
 
 
@@ -40,6 +41,19 @@ def test_reads_count_top_level_jobs_in_the_window(catalog):
     assert used["table:core.sales.daily_totals"]["reads"] == 4 and used["table:core.sales.daily_totals"]["shapes"] == 2
     assert used["table:core.sales.quiet"] == {"reads": 0, "shapes": 0, "last_read": None}
     assert popularity.reads(catalog, ["table:core.sales.quiet"], since=timedelta(days=120))["table:core.sales.quiet"]["reads"] == 1
+
+
+def test_reads_are_kept_by_day_and_counted_again_from_a_day_on(catalog):
+    assert popularity.counts(catalog, ["table:core.sales.daily_totals", "table:core.sales.quiet"]) == {"table:core.sales.daily_totals": 4, "table:core.sales.quiet": 0}
+    job(catalog, "j4", ["core.sales.quiet"], days_ago=2)
+    job(catalog, "older", ["core.sales.quiet"], days_ago=100)
+    assert popularity.counts(catalog, ["table:core.sales.quiet"])["table:core.sales.quiet"] == 0  # not counted until the history's sync says so
+    popularity.refresh(catalog, now() - timedelta(days=3))
+    assert popularity.counts(catalog, ["table:core.sales.quiet"])["table:core.sales.quiet"] == 1
+    assert popularity.counts(catalog, ["table:core.sales.quiet"], since=timedelta(days=120))["table:core.sales.quiet"] == 2  # the day 90 days back is kept
+    popularity.refresh(catalog)
+    assert popularity.counts(catalog, ["table:core.sales.quiet"], since=timedelta(days=120))["table:core.sales.quiet"] == 3
+    assert popularity.counts(catalog, ["table:core.sales.daily_totals"])["table:core.sales.daily_totals"] == 4  # counted again, not twice
 
 
 def test_tables_read_together_and_the_most_read(catalog):
@@ -52,6 +66,8 @@ def test_tables_read_together_and_the_most_read(catalog):
 def test_lists_and_search_put_the_most_read_first(catalog, database, capsys):
     assert [t["key"] for t in catalog.tables(sort="reads")][:2] == ["table:core.sales.daily_totals", "table:core.sales.stores"]
     assert catalog.tables()[0]["key"] == "table:core.sales.daily_totals" and catalog.tables()[0]["reads"] == 4
+    second = catalog.table_page(sort="reads", limit=1, offset=1)  # ordered by every table's reads, then cut to the page
+    assert [(t["key"], t["reads"]) for t in second["tables"]] == [("table:core.sales.stores", 2)] and second["total"] == 3
     assert [r["key"] for r in catalog.find("sales amount", kind="column")] == ["column:core.sales.daily_totals.amount", "column:core.sales.quiet.amount"]
     usage = catalog.get("core.sales.daily_totals")["usage"]
     assert usage["reads"] == 4 and usage["read_with"][0]["table"] == "core.sales.stores"
