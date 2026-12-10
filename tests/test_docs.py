@@ -192,3 +192,140 @@ def test_an_odcl_comment_shown_as_an_example_in_a_code_block_is_not_the_page_s_b
     assert block is None and kept == body
     block, kept = docs.odcl_block(None, body + "\n<!-- odcl\nkind: guide\n-->\n")
     assert block == {"kind": "guide"} and "kind: finding" in kept
+
+
+def test_a_dry_run_says_what_an_import_would_do_and_keeps_none_of_it(database, catalog, kb, capsys):
+    from odcl.cli import main
+    planned = load(catalog, kb, dry_run=True)
+    assert planned["dry_run"] and planned["documents"] == {"added": 2, "changed": 0, "unchanged": 0, "retired": 0}
+    assert planned["pages"] == {"added": [GLOSSARY, PAGE], "changed": [], "retired": []} and PAGE in planned["unresolved"]
+    assert catalog.find(kind="document") == []                                   # nothing was written
+    assert {k: v for k, v in load(catalog, kb).items() if k != "dry_run"} == {k: v for k, v in planned.items() if k != "dry_run"}  # and an import does just that
+    page = kb / "docs" / "reference" / "order-status.md"
+    page.write_text(page.read_text().replace("Cancelled, which", "Cancelled or voided, which"))
+    (kb / "docs" / "glossary" / "amount.md").unlink()
+    planned = load(catalog, kb, dry_run=True)
+    assert planned["pages"] == {"added": [], "changed": [PAGE], "retired": [GLOSSARY]}
+    assert len(catalog.get(PAGE)["history"]) == 1 and not catalog.get(GLOSSARY)["retired"]
+
+    db = ["--database-url", database, "--as", "ana"]
+    assert main([*db, "import", "--docs", str(kb), "--repo-url", REPO, "--commit", COMMIT, "--dry-run"]) == 1  # a page names what the catalog lacks
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("(dry run) 1 documents: 0 added, 1 changed, 0 unchanged, 1 retired")
+    assert out[1:3] == [f"  would change  {PAGE}", f"  would retire  {GLOSSARY}"] and "the catalog does not have" in out[3]
+    page.write_text(page.read_text().replace("    - key: column:warehouse.sales.orders.legacy_flag\n", "").replace("      section: shipping-windows\n", ""))
+    assert main([*db, "import", "--docs", str(kb), "--repo-url", REPO, "--commit", COMMIT, "--dry-run"]) == 0     # everything resolves
+    assert main([*db, "import", "--dbt", "target", "--dry-run"]) == 1 and "go with --docs" in capsys.readouterr().err
+
+
+def git(where, *argv):
+    import subprocess
+    done = subprocess.run(["git", "-C", str(where), "-c", "user.name=Ana", "-c", "user.email=ana@example.com", "-c", "commit.gpgsign=false", *argv],
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def checkout(kb, tmp_path, monkeypatch):
+    """A clone of a repository that holds the knowledge base, with main as its default branch, and a second clone to push from."""
+    import os
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)  # not this machine's settings, such as a hooks folder shared by every repository
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    origin, clone, other = tmp_path / "origin.git", tmp_path / "clone", tmp_path / "other"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(kb, "init", "-q", "-b", "main")
+    git(kb, "add", ".")
+    git(kb, "commit", "-q", "-m", "pages")
+    git(kb, "push", "-q", str(origin), "main")
+    for path in (clone, other):
+        git(tmp_path, "clone", "-q", str(origin), str(path))
+    return clone, other
+
+
+def test_an_import_says_which_pages_it_read_with_uncommitted_changes(catalog, checkout):
+    clone, _ = checkout
+    assert docs.import_docs(catalog, [str(clone / "docs")])["uncommitted"] == []
+    page = clone / "docs" / "reference" / "order-status.md"
+    page.write_text(page.read_text() + "\nA note not committed yet.\n")
+    again = docs.import_docs(catalog, [str(clone / "docs")], dry_run=True)
+    assert len(again["uncommitted"]) == 1 and again["uncommitted"] == again["pages"]["changed"]
+
+
+def test_the_hook_imports_after_a_pull_on_the_default_branch_when_nothing_is_uncommitted(database, catalog, checkout, capsys, monkeypatch):
+    import os
+    import sys
+    import time
+
+    from odcl.cli import main
+    clone, other = checkout
+    assert main(["import", "--docs", str(clone / "docs"), "--install-hook"]) == 0  # no database is needed to write a hook
+    assert "after each pull on main" in capsys.readouterr().out
+    hook = docs.install_hook([str(clone / "docs")], command=[sys.executable, "-m", "odcl.cli"])
+    assert hook["installed"] and hook["branch"] == "main" and hook["paths"] == ["docs"] and hook["runs"].endswith("import --docs docs")
+    assert os.access(hook["hook"], os.X_OK) and os.access(hook["script"], os.X_OK) and database not in open(hook["script"]).read()
+    monkeypatch.setenv("ODCL_DATABASE_URL", database)
+    monkeypatch.setenv("ODCL_USER", "hook")
+    log = clone / ".git" / "odcl-docs-import.log"
+
+    def pull(change):
+        page = other / "docs" / "reference" / "order-status.md"
+        page.write_text(page.read_text() + f"\n{change}\n")
+        git(other, "commit", "-q", "-am", change)
+        git(other, "push", "-q", "origin", "main")
+        before = log.read_text().count("\n") if log.exists() else 0
+        git(clone, "pull", "-q", "--no-rebase")
+        return before
+
+    def wait(before, word):
+        for _ in range(150):
+            lines = log.read_text().splitlines()[before:] if log.exists() else []
+            if any(word in line for line in lines):
+                return lines
+            time.sleep(0.2)
+        raise AssertionError(log.read_text() if log.exists() else "the hook wrote no log")
+
+    wait(pull("First change."), " done")
+    page = catalog.get("document:" + [k for k in (r["key"].removeprefix("document:") for r in catalog.find(kind="document")) if k.endswith("order-status.md")][0])
+    assert "First change." in page["text"] and page["commit"] == git(clone, "rev-parse", "HEAD") and page["registered_by"] == "hook"
+
+    draft = clone / "docs" / "reference" / "draft.md"
+    draft.write_text("---\nodcl:\n  kind: finding\n---\n# A draft\n")                         # an uncommitted page: the hook stands back
+    assert "skipped: uncommitted changes under docs" in wait(pull("Second change."), "skipped")[-1]
+    draft.unlink()
+    git(clone, "switch", "-q", "-c", "feature")                                                   # not the default branch: nothing, not even a log line
+    git(clone, "merge", "-q", "--no-ff", "-m", "merge", "origin/main")
+    before = log.read_text()
+    git(other, "commit", "-q", "--allow-empty", "-m", "empty")
+    git(other, "push", "-q", "origin", "main")
+    git(clone, "pull", "-q", "--no-rebase", "origin", "main")
+    time.sleep(1)
+    assert log.read_text() == before and "Second change." not in catalog.get(page["key"])["text"]
+
+
+def test_a_hook_someone_else_wrote_is_left_alone_and_the_line_to_add_is_said(checkout, capsys):
+    from odcl.cli import main
+    clone, _ = checkout
+    theirs = clone / ".git" / "hooks" / "post-merge"
+    theirs.write_text("#!/bin/sh\nnpm install\n")
+    assert main(["import", "--docs", str(clone / "docs"), "--install-hook", "--branch", "trunk"]) == 0
+    out = capsys.readouterr().out
+    line = 'odcl_docs="$(git rev-parse --git-common-dir)/hooks/odcl-docs-import"; [ -x "$odcl_docs" ] && "$odcl_docs"'
+    assert "is a hook odcl did not write" in out and line in out
+    assert theirs.read_text() == "#!/bin/sh\nnpm install\n" and "= trunk ]" in (theirs.parent / "odcl-docs-import").read_text()
+    theirs.write_text(theirs.read_text() + line + "\n")
+    assert docs.install_hook([str(clone / "docs")])["installed"]                                   # once the line is there, it is installed
+    assert main(["import", "--docs", str(clone / "docs"), "--install-hook", "--dry-run"]) == 1 and "imports nothing" in capsys.readouterr().err
+    assert main(["import", "--docs", str(clone / "docs"), "--branch", "main"]) == 1 and "--install-hook" in capsys.readouterr().err
+
+
+def test_a_hooks_folder_shared_between_repositories_is_never_written_to(checkout, tmp_path, capsys):
+    from odcl.cli import main
+    clone, _ = checkout
+    shared = tmp_path / "shared-hooks"
+    shared.mkdir()
+    git(clone, "config", "core.hooksPath", str(shared))
+    assert main(["import", "--docs", str(clone / "docs"), "--install-hook"]) == 0
+    out = capsys.readouterr().out
+    assert list(shared.iterdir()) == [] and (clone / ".git" / "hooks" / "post-merge").exists() and (clone / ".git" / "hooks" / "odcl-docs-import").exists()
+    assert f"git runs hooks from {shared.resolve().as_posix()} here" in out.replace(shared.as_posix(), shared.resolve().as_posix()) and "has this line:" in out

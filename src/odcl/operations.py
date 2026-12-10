@@ -70,6 +70,8 @@ class Operation:
     mcp_wrap: str | None = None  # the key an MCP result is put under, for a result that is a list
     text: Callable[[Any, dict], list[str]] | None = None
     remote: Callable[[dict], tuple[str, dict]] | None = None  # through a server: the operation and params to send, worked out here
+    here: Callable[[dict], Any] | None = None  # the command line asks this first: an answer that needs no catalog, or None to run as usual
+    failed: Callable[[Any, dict], bool] | None = None  # whether a result makes the command exit 1, such as a check that found something
 
 
     def lines(self, result, params: dict) -> list[str]:
@@ -227,7 +229,19 @@ def _history(catalog, table, since="7d", patterns=False, limit=100):
 IMPORT_FROM = ("dbt", "bigquery", "postgres", "dataform", "vertex_manifest", "openlineage", "docs", "sql_definitions", "quality", "dbt_tests")
 
 
+def _import_here(a: dict):
+    """What `import` answers without a catalog: installing the git hook that keeps documents imported."""
+    require(a["docs"] or not (a["dry_run"] or a["install_hook"] or a["branch"]), "import", "--dry-run, --install-hook and --branch go with --docs")
+    require(a["install_hook"] or not a["branch"], "branch", "--branch names the branch the hook of --install-hook imports on")
+    if not a["install_hook"]:
+        return None
+    require(not (a["dry_run"] or a["commit"]), "import", "--install-hook writes the hook and imports nothing: leave out --dry-run and --commit")
+    return _module("docs").install_hook(a["docs"], branch=a["branch"], repo_url=a["repo_url"])
+
+
 def _import(catalog, **a):
+    require(not a["install_hook"], "import", "--install-hook is run from the command line, in the repository")
+    _import_here(a)  # the same checks of what goes with what
     require(sum(map(bool, (a[k] for k in IMPORT_FROM))) == 1,
             "import", "Import from one place: --dbt PATH, --bigquery TABLE..., --postgres URL, --dataform INVOCATION, --vertex-manifest PATH, "
                       "--openlineage FILE, --docs PATH..., --sql-definitions FILE, --quality FILE or --dbt-tests PATH")
@@ -240,7 +254,7 @@ def _import(catalog, **a):
     if a["sql_definitions"]:
         return _module("sqldefs").import_definitions(catalog, a["sql_definitions"], dialect=a["dialect"], system=a["system"])
     if a["docs"]:
-        return _module("docs").import_docs(catalog, a["docs"], repo_url=a["repo_url"], commit=a["commit"])
+        return _module("docs").import_docs(catalog, a["docs"], repo_url=a["repo_url"], commit=a["commit"], dry_run=bool(a["dry_run"]))
     if a["openlineage"]:
         openlineage = _module("openlineage")
         return {"events": [openlineage.ingest(catalog, e) for e in openlineage.read_events(a["openlineage"])]}
@@ -455,10 +469,22 @@ def _import_text(result, params):
     """What an import did. Each importer says it in its own words, told apart by where it read from."""
     if params.get("quality") or params.get("dbt_tests"):
         return [f"{result['added']} results added, {result['unchanged']} already kept"] + [f"  not registered: {u}" for u in result["unresolved"]]
+    if params.get("install_hook"):
+        r = result
+        return ([f"Imports {', '.join(r['paths'])} after each pull on {r['branch']}, when it has no uncommitted changes", f"  hook    {r['hook']}"] if r["installed"]
+                else [f"{r['hook']} is a hook odcl did not write, so it is left as it is. Add this line to it:", f"  {r['add']}"]) + [
+            f"  script  {r['script']}", f"  runs    {r['runs']}", f"  log     {r['log']}"] + ([
+            f"git runs hooks from {r['shared_hooks']} here (core.hooksPath), a folder other repositories share, so nothing was written there.",
+            "The hook runs only if its post-merge runs each repository's own hooks, or has this line:", f"  {r['line']}"] if r["shared_hooks"] else []) + [
+            "The hook uses the database in $ODCL_DATABASE_URL (and $ODCL_USER or $ODCL_TOKEN) of the shell that pulls."]
     if params.get("docs"):
         c = result["documents"]
-        out = [f"{c['added'] + c['changed'] + c['unchanged']} documents: {c['added']} added, {c['changed']} changed, {c['unchanged']} unchanged, "
-               f"{c['retired']} retired; {result['skipped']} files without an odcl block skipped"]
+        dry = result.get("dry_run")
+        out = [("(dry run) " if dry else "") + f"{c['added'] + c['changed'] + c['unchanged']} documents: {c['added']} added, {c['changed']} changed, "
+               f"{c['unchanged']} unchanged, {c['retired']} retired; {result['skipped']} files without an odcl block skipped"]
+        if dry:
+            out += [f"  would {how}  {key}" for how, change in (("add   ", "added"), ("change", "changed"), ("retire", "retired")) for key in result["pages"][change]]
+        out += [f"  {key}  has uncommitted changes: its commit and link are of the page before them" for key in result.get("uncommitted") or []]
         for key, items in result["unresolved"].items():
             entries = [i for i in items if not i.startswith("section ")]
             sections = [i.removeprefix("section ") for i in items if i.startswith("section ")]
@@ -866,6 +892,10 @@ def _ops() -> list[Operation]:
                    Param("docs", "Markdown pages, or folders of them, whose frontmatter has an odcl block", kind="list", nargs="+", metavar="PATH"),
                    Param("repo_url", "with --docs: the repository's web address, when git cannot say", metavar="URL"),
                    Param("commit", "with --docs: the commit the pages were read at, when git cannot say", metavar="SHA"),
+                   Param("dry_run", "with --docs: say what an import would add, change and retire, and what would not resolve, and write nothing; "
+                                    "fails when something does not resolve", kind="bool"),
+                   Param("install_hook", "with --docs: write a git hook that imports the folders after each pull, instead of importing now", kind="bool"),
+                   Param("branch", "with --install-hook: the branch the hook imports on (default: the repository's default branch)"),
                    Param("openlineage", "OpenLineage events: one JSON event, a JSON list of them, or JSON Lines", metavar="FILE"),
                    Param("postgres", "a PostgreSQL database to read tables, views, view lineage and foreign keys from, e.g. postgresql://reader@host/dbname "
                                      "(the URL is not kept)", metavar="URL"),
@@ -879,7 +909,8 @@ def _ops() -> list[Operation]:
                    Param("source", "with --quality: where the results come from, such as great_expectations (default: quality)"),
                    Param("dialect", "with --sql-definitions: the SQL dialect, as sqlglot names it (default: bigquery)", default="bigquery"),
                    Param("project", "with --bigquery: the project the API calls are made from (default: your credentials' project)")),
-                  role="importer", cli="import", text=_import_text),
+                  role="importer", cli="import", text=_import_text, here=_import_here,
+                  failed=lambda r, p: bool(p.get("dry_run") and r["unresolved"])),
         Operation("record_quality", "keep data-quality results (importer)", lambda c, source, results: _module("quality").record(c, results, source),
                   (Param("source", required=True), Param("results", kind="any", required=True)), role="importer", http="POST /v1/quality"),
         Operation("sync", "the query jobs a BigQuery project ran since the last sync", _sync,
