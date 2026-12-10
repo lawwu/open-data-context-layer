@@ -174,6 +174,20 @@ def test_the_table_list_counts_columns_and_users_and_filters_by_layer_and_system
     assert catalog.tables(system="bigquery") == []
 
 
+def test_users_are_counted_alike_from_each_entry_down_and_from_what_projects_use_up(catalog, monkeypatch):
+    catalog.put("project", {"name": "churn-model", "description": "Predict churn"})
+    catalog.use("churn-model", [f"{GOLD}.plan_tier"])
+    catalog.put("project", {"name": "support-report", "description": "Ticket volumes"})
+    catalog.use("support-report", ["churn.bronze.tickets", GOLD])  # tables used whole: their columns' lineage counts too
+
+    def listed():
+        return catalog.tables() + catalog.find("", "column", limit=2000)
+    down = listed()
+    assert {t["used_by"] for t in down} == {0, 1, 2}
+    monkeypatch.setattr("odcl.store.MANY_ENTRIES", 0)  # as a list of more than a thousand is counted
+    assert listed() == down
+
+
 def test_a_page_of_the_table_list_is_a_slice_of_it_with_the_total_and_the_choices(catalog):
     catalog.put("project", {"name": "churn-model", "description": "Predict churn"})
     catalog.use("churn-model", [f"{GOLD}.plan_tier"])
@@ -297,6 +311,10 @@ def test_copies_of_a_definition_are_linked_by_pattern_and_lineage_and_users_go_t
         [user] = c.used_by(f"{definition}.net_total")["projects"]
         assert (user["project"], user["how"], user["through"]) == ("project:revenue-model", "downstream", f"column:{copy}.net_total")
         assert {t["key"]: t["used_by"] for t in c.tables()}[f"table:{definition}"] == 1
+        down = {t["key"]: t["used_by"] for t in c.tables(copies=True)}
+        with pytest.MonkeyPatch.context() as patch:  # counted from the uses up, as a long list is: through the copy all the same
+            patch.setattr("odcl.store.MANY_ENTRIES", 0)
+            assert {t["key"]: t["used_by"] for t in c.tables(copies=True)} == down
         up = [n["key"] for n in c.lineage(f"{copy}.net_total", "up")["upstream"]]
         assert up == [f"column:{definition}.net_total", "column:core.ref.discounts.discounted"]  # through the copy to the definition and its input
         assert "column:core.ref.discounts.discounted" in [n["key"] for n in c.uses("revenue-model", upstream=True)["built_from"]]
