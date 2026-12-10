@@ -1037,22 +1037,33 @@ function select(label, value, options, go) {
     options.map(([v, t]) => h("option", { value: v, selected: v === value }, t))));
 }
 
+const PAGE = 100;  // tables a page of the list shows: the server counts and summarises only these
+
 async function tablesPage(params) {
   const layer = params.get("layer") || "", system = params.get("system") || "", sort = params.get("sort") || "";
-  const all = await api(`/v1/tables${sort ? `?sort=${enc(sort)}` : ""}`);
-  const shown = all.filter((t) => (!layer || t.layer === layer) && (!system || t.system === system));
-  const choices = (field) => [["", "all"], ...[...new Set(all.map((t) => t[field]).filter(Boolean))].sort().map((v) => [v, v])];
-  const go = (next) => {
-    const q = new URLSearchParams({ layer, system, sort, ...next });
-    for (const [k, v] of [...q]) if (!v) q.delete(k);
-    location.hash = `#/tables${q.toString() ? `?${q}` : ""}`;
+  const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+  const asked = new URLSearchParams({ limit: PAGE, offset: (page - 1) * PAGE });
+  for (const [k, v] of [["layer", layer], ["system", system], ["sort", sort]]) if (v) asked.set(k, v);
+  const found = await api(`/v1/tables/page?${asked}`);
+  const shown = found.tables, pages = Math.max(1, Math.ceil(found.total / PAGE));
+  const choices = (values) => [["", "all"], ...values.map((v) => [v, v])];
+  const href = (next) => {
+    const q = new URLSearchParams({ layer, system, sort, page: "", ...next });  // a new filter or order starts at the first page
+    for (const [k, v] of [...q]) if (!v || (k === "page" && v === "1")) q.delete(k);
+    return `#/tables${q.toString() ? `?${q}` : ""}`;
   };
+  const go = (next) => { location.hash = href(next); };
+  const first = (page - 1) * PAGE + 1;
+  const pager = () => found.total > PAGE ? h("div", { class: "controls pager" },
+    page > 1 ? h("a", { href: href({ page: String(page - 1) }) }, "← Previous") : h("span", { class: "muted" }, "← Previous"),
+    h("span", { class: "muted" }, shown.length ? `${first.toLocaleString()}–${(first + shown.length - 1).toLocaleString()} of ${found.total.toLocaleString()}` : `Page ${page} of ${pages}`),
+    page < pages ? h("a", { href: href({ page: String(page + 1) }) }, "Next →") : h("span", { class: "muted" }, "Next →")) : null;
   render(h("h1", {}, "Tables"),
-    h("p", { class: "sub" }, "Every table the importers and people have registered. A definition stands for its copies in each tenant. Find a column by searching, or from its table."),
-    h("div", { class: "controls" }, select("Layer", layer, choices("layer"), (v) => go({ layer: v })),
-      select("System", system, choices("system"), (v) => go({ system: v })),
-      select("Order", sort, [["", "by name"], ["reads", "most read first"]], (v) => go({ sort: v })), h("span", { class: "muted" }, plural(shown.length, "table"))),
-    shown.length ? h("table", {},
+    h("p", { class: "sub" }, "Every table the importers and people have registered. A definition stands for its copies in each tenant. Find a table or a column by searching."),
+    h("div", { class: "controls" }, select("Layer", layer, choices(found.layers), (v) => go({ layer: v })),
+      select("System", system, choices(found.systems), (v) => go({ system: v })),
+      select("Order", sort, [["", "by name"], ["reads", "most read first"]], (v) => go({ sort: v })), h("span", { class: "muted" }, plural(found.total, "table"))),
+    shown.length ? [h("table", {},
       h("thead", {}, h("tr", {}, ["Table", "Layer", "System", "Columns", "Rows", "Size", "Used by", "Reads (30d)", "Changed"].map((x, i) => h("th", { scope: "col", class: i >= 3 && i <= 7 ? "num" : null }, x)))),
       h("tbody", {}, shown.map((t) => h("tr", {},
         h("td", {}, entryLink(t.key, t.title), standsNote(t), t.description ? h("div", { class: "muted" }, t.description.length > 140 ? `${t.description.slice(0, 140)}…` : t.description) : null),
@@ -1060,8 +1071,8 @@ async function tablesPage(params) {
         h("td", { class: "num", title: t.measured && t.measured.modified ? `Data last modified ${t.measured.modified.slice(0, 10)}` : null }, t.measured && t.measured.rows !== null ? t.measured.rows.toLocaleString() : "—"),
         h("td", { class: "num" }, (t.measured && bytesText(t.measured.bytes)) || "—"),
         h("td", { class: "num" }, t.used_by ? plural(t.used_by, "project") : "—"), h("td", { class: "num" }, t.reads ? t.reads.toLocaleString() : "—"),
-        h("td", {}, when(t.changed))))))
-      : h("p", { class: "muted" }, all.length ? "No table matches these filters." : "No table is registered yet."));
+        h("td", {}, when(t.changed)))))), pager()]
+      : h("p", { class: "muted" }, found.total ? "No table on this page." : layer || system ? "No table matches these filters." : "No table is registered yet."));
 }
 
 async function projectsPage() {

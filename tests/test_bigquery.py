@@ -100,6 +100,8 @@ def test_a_window_of_jobs_is_kept_once_however_often_it_is_read(catalog):
     assert by_id["ctas"]["project"] == "jobs-p" and by_id["ctas"]["location"] == "us-central1"  # where it ran, not where the table lives
     assert history["totals"] == {"jobs": 4, "billed_bytes": 420, "slot_ms": 200}
     assert history["synced"] == [{"project": "jobs-p", "until": "2026-09-02T07:00:00+00:00"}]
+    from odcl import popularity  # the sync counts each day's reads for lists and search: the lookups and the script, not the monitor
+    assert popularity.counts(catalog, [f"table:{FEATURES}"], since=T0 - dt.timedelta(days=1)) == {f"table:{FEATURES}": 3}
 
     # a read of another project's table is found from that table, and a script's write from its child statement
     assert [j["job_id"] for j in catalog.table_history("other-p.raw.shift_totals", since=T0 - dt.timedelta(days=1))["jobs"]] == ["ctas"]

@@ -190,6 +190,8 @@ def sync_jobs(catalog: Catalog, project: str, *, client, since: datetime | None 
                     counts["added"] += _store_job(db, record, template(record.get("sql")) if sql == "templates" else None, sql == "templates")
             counts["pages"] += 1
             unreachable.update(page["unreachable"])
+    from .popularity import refresh
+    refresh(catalog, since)  # the reads of each day this window touched, counted again for lists and search
     if not unreachable and not explicit:  # a location Google could not reach was not read, so the window is not finished
         db.execute("INSERT INTO sync_cursors (source, execution_project, location, completed_until) VALUES (%s, %s, %s, %s) "
                    "ON CONFLICT (source, execution_project, location) DO UPDATE SET "

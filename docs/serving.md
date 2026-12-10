@@ -17,6 +17,7 @@ The web page has a page each for Tables (filtered by layer and system), Projects
 | `GET /v1/entries/{key}/lineage?direction=up\|down\|both` | `lineage` |
 | `GET /v1/entries/{key}/used-by` | `used_by` |
 | `GET /v1/tables?layer=&system=&copies=` | `tables` |
+| `GET /v1/tables/page?layer=&system=&sort=&limit=100&offset=0` | `table_page`: one page of the tables, with `total` and the `layers` and `systems` to choose from; what the web page's list reads |
 | `GET /v1/projects` | `projects` |
 | `GET /v1/projects/{name}/uses?upstream=true` | `uses` |
 | `GET /v1/query-history?table=&since=7d&patterns=true` | `table_history` |

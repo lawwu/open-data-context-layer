@@ -21,6 +21,7 @@ MCP tools answer. It runs on the standard library's threaded HTTP server, with o
     GET  /v1/entries/{key}/documents             the documents that describe it
     GET  /v1/entries/{key}/tenants?tenant=&limit= a definition's tenants: coverage, what differs rolled up, schema differences, rows
     GET  /v1/tables?layer=&system=&retired=&copies=  every table, with its columns and users counted (retired ones with retired=1)
+    GET  /v1/tables/page?layer=&system=&sort=&limit=&offset=   one page of them: {tables, total, layers, systems}
     GET  /v1/privacy?pii_only=&table=             every column's personal-data flag, scrubbing, data category and retention
     GET  /v1/projects                            every project, with its uses and latest model version
     GET  /v1/projects/{name}/uses?upstream=
