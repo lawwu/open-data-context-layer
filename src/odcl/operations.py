@@ -226,7 +226,7 @@ def _history(catalog, table, since="7d", patterns=False, limit=100):
     return catalog.table_history(table, span(since), bool(patterns), limit)
 
 
-IMPORT_FROM = ("dbt", "bigquery", "postgres", "dataform", "vertex_manifest", "openlineage", "docs", "sql_definitions", "quality", "dbt_tests")
+IMPORT_FROM = ("dbt", "bigquery", "postgres", "dataform", "vertex_manifest", "openlineage", "docs", "sql_definitions", "quality", "dbt_tests", "coverage")
 
 
 def _import_here(a: dict):
@@ -244,7 +244,11 @@ def _import(catalog, **a):
     _import_here(a)  # the same checks of what goes with what
     require(sum(map(bool, (a[k] for k in IMPORT_FROM))) == 1,
             "import", "Import from one place: --dbt PATH, --bigquery TABLE..., --postgres URL, --dataform INVOCATION, --vertex-manifest PATH, "
-                      "--openlineage FILE, --docs PATH..., --sql-definitions FILE, --quality FILE or --dbt-tests PATH")
+                      "--openlineage FILE, --docs PATH..., --sql-definitions FILE, --quality FILE, --dbt-tests PATH or --coverage FILE")
+    require(a["coverage"] or not (a["definition"] or a["replace"]), "import", "--definition and --replace go with --coverage")
+    if a["coverage"]:
+        tenants = _module("tenants")
+        return tenants.record_coverage(catalog, tenants.read_listing(a["coverage"]), definition=a["definition"], replace=bool(a["replace"]))
     if a["quality"] or a["dbt_tests"]:
         quality = _module("quality")
         return quality.record(catalog, quality.read_jsonl(a["quality"]) if a["quality"] else quality.dbt_results(a["dbt_tests"]),
@@ -334,14 +338,30 @@ def _propose_manifest(catalog, pipeline_run, trainer=None, loader=None, loader_o
 
 
 # ---- what a person reads on the command line --------------------------------------------------------------------
+def _at(t: dict) -> str:
+    """Which tenants a fact is of, and whether a copy has it from its definition."""
+    if t.get("count"):
+        named = ", ".join(t["tenants"]) + (", …" if t["count"] > len(t["tenants"]) else "")
+        return f" at {named}" if t["count"] == 1 else f" at {t['count']:,} tenants ({named})"
+    return f" at {t['tenant']}" if t.get("tenant") else ""
+
+
 def _trap(t: dict, asked: str | None = None) -> str:
-    return (f"trap ({t['severity'] or 'medium'}): {t['says']}" + (f"  (about {short(t['on'])})" if asked and t["on"] != asked else "")
-            + f"  [{short(t['document'])}" + (f"#{t['section']}" if t["section"] else "") + "]")
+    return (f"trap ({t['severity'] or 'medium'}){_at(t)}: {t['says']}" + (f"  (about {short(t['on'])})" if asked and t["on"] != asked else "")
+            + f"  [{short(t['document'])}" + (f"#{t['section']}" if t["section"] else "") + "]" + ("  (from the definition)" if t.get("from_definition") else ""))
+
+
+def _stands(r: dict) -> str:
+    """Where a table or column stands among tenants, for a list: a definition's count, a copy's definition."""
+    if "tenants" in r:
+        has = r.get("at_tenant")
+        return f"  in {_count(r['tenants'], 'tenant')}" + (f" ({has['tenant']}: {has['path'] or 'listed'})" if has else "")
+    return f"  (copy of {short(r['definition'])}" + (f" for {r['tenant']}" if r.get("tenant") else "") + ")" if r.get("definition") else ""
 
 
 def _find_text(result, params):
     return [f"{r['key']}" + (f"  [{r['layer']}]" if r.get("layer") else "") + (f"  used by {r['used_by']}" if r.get("used_by") else "")
-            + ("  (retired)" if r.get("retired") else "") + "".join(f"\n    ! {_trap(t, r['key'])}" for t in r.get("traps") or [])
+            + _stands(r) + ("  (retired)" if r.get("retired") else "") + "".join(f"\n    ! {_trap(t, r['key'])}" for t in r.get("traps") or [])
             + (f"\n    {r['description']}" if r["description"] else "") for r in result] or ["Nothing found."]
 
 
@@ -357,8 +377,9 @@ def _documents_text(result, params):
     asked = short(params["key"]).lower()
     return [f"{d['document']}" + (f"  #{d['section']}" if d["section"] else "")
             + (f"  {d['claim']}" + (f" ({d['severity'] or 'medium'})" if d["claim"] == "trap" or d["severity"] else "") + ":" if d["claim"] else "")
-            + (f"{' ' if d['claim'] else '  '}{d['says']}" if d["says"] else "")
-            + (f"  (about {d['through']})" if short(d["through"]) != asked else "") + ("  (redefined since the page described it)" if d["changed_since"] else "")
+            + (f"{' ' if d['claim'] else '  '}{d['says']}" if d["says"] else "") + (f"  (tenant {d['tenant']})" if d.get("tenant") else "")
+            + (f"  (about {d['through']})" if short(d["through"]) != asked else "") + ("  (from the definition)" if d.get("from_definition") else "")
+            + ("  (redefined since the page described it)" if d["changed_since"] else "")
             for d in result] or ["No document describes this."]
 
 
@@ -366,11 +387,31 @@ def _join_line(j: dict) -> str:
     return (f"{'works' if j['works'] else 'FAILS'}  " + " and ".join(f"{short(p['left'])} = {short(p['right'])}" for p in j["on"])
             + (f"  {j['match_rate']:.1%} matched" if j["match_rate"] is not None else "") + (f"  tenant {j['tenant']}" if j["tenant"] else "")
             + (f"  measured {j['measured']}" if j["measured"] else "") + (f"  [{short(j['document'])}]" if j["document"] else f"  [{j['recorded_by']}, join {j['id']}]")
-            + ("  (a column was redefined since)" if j["changed_since"] else "") + (f"\n    {j['says']}" if j["says"] else ""))
+            + ("  (a column was redefined since)" if j["changed_since"] else "") + ("  (from the definition)" if j.get("from_definition") else "")
+            + (f"\n    {j['says']}" if j["says"] else ""))
 
 
 def _joins_text(result, params):
     return [_join_line(j) for j in result] or ["No join has been measured here."]
+
+
+def _tenants_text(result, params):
+    """A definition's tenants: the roll-ups first, then a line per tenant."""
+    covered = result["coverage"]
+    out = [f"{result['key']}  in {_count(result['tenants'], 'tenant')}, {result['registered']} registered"
+           + (f"; {covered['rows']:,} rows" if covered and covered["rows"] is not None else "")]
+    out += [f"  {r['claim']:<9} {r['says']}" + (f"  (about {short(r['on'])})" if r["claim"] not in ("join", "coverage") and r["on"] != result["key"] else "")
+            + ("  " + " and ".join(f"{short(p['left'])} = {short(p['right'])}" for p in r["join"]) if r["claim"] == "join" else "") for r in result["rollups"]]
+    out += [f"  schema    {d['says']} ({', '.join(d['tenants'])}{', …' if d['count'] > len(d['tenants']) else ''})" for d in result["schema"]["differences"]]
+    for r in result.get("rows") or []:
+        spans = " to ".join(x for x in (r["first"], r["last"]) if x)
+        out.append(f"{r['tenant'] or '(no tenant named)'}  {r['path'] or '(path not listed)'}" + ("  registered" if r["copy"] else "")
+                   + (f"  {r['rows']:,} rows" if r["rows"] is not None else "") + (f"  {spans}" if spans else "")
+                   + (f"  lacks {', '.join(r['missing_columns'])}" if r["missing_columns"] else "") + (f"  adds {', '.join(r['extra_columns'])}" if r["extra_columns"] else ""))
+        out += [f"    {c['claim']}" + (f" ({c['severity']})" if c["severity"] else "") + f": {c['says']}  [{short(c['document'])}]" for c in r["claims"]]
+        out += [f"    join {'works' if j['works'] else 'FAILS'}  " + " and ".join(f"{short(p['left'])} = {short(p['right'])}" for p in j["on"])
+                + (f"  {j['match_rate']:.1%} matched" if j["match_rate"] is not None else "") for j in r["joins"]]
+    return out + ([f"... and more: --limit {params.get('limit') or 100} shows the first"] if result.get("more") else [])
 
 
 def _used_by_text(result, params):
@@ -467,6 +508,10 @@ def _explain_model_text(result, params):
 
 def _import_text(result, params):
     """What an import did. Each importer says it in its own words, told apart by where it read from."""
+    if params.get("coverage"):
+        return [f"{_count(result['added'] + result['changed'] + result['unchanged'], 'tenant')}: {result['added']} added, {result['changed']} changed, "
+                f"{result['unchanged']} unchanged" + (f", {result['removed']} removed" if params.get("replace") else "")] + [
+            f"  not kept: {u}" for u in result["unresolved"]]
     if params.get("quality") or params.get("dbt_tests"):
         return [f"{result['added']} results added, {result['unchanged']} already kept"] + [f"  not registered: {u}" for u in result["unresolved"]]
     if params.get("install_hook"):
@@ -547,11 +592,12 @@ def _privacy_export_text(result, params):
     import csv
     import io
     out = io.StringIO()
-    fields = ["key", "table", "column", "dtype", "pii", "scrubbing", "data_category", "retention", "owner", "table_pii", "inherited"]
+    fields = ["key", "table", "column", "dtype", "pii", "scrubbing", "data_category", "retention", "owner", "table_pii", "inherited", "from_definition"]
     writer = csv.DictWriter(out, fields, lineterminator="\n")
     writer.writeheader()
     for c in result:
-        writer.writerow({**c, **{f: {True: "yes", False: "no", None: ""}[c[f]] for f in ("pii", "table_pii")}, "inherited": " ".join(c["inherited"])})
+        writer.writerow({**c, **{f: {True: "yes", False: "no", None: ""}[c[f]] for f in ("pii", "table_pii")}, "inherited": " ".join(c["inherited"]),
+                         "from_definition": " ".join(c["from_definition"])})
     return [out.getvalue().rstrip("\n")]
 
 
@@ -610,6 +656,8 @@ PRIVACY = (Param("pii", "whether it holds personal data", choices=("yes", "no", 
            Param("data_category", "e.g. contact, financial, health; a column without one takes its table's", metavar="CATEGORY"),
            Param("retention", "how long it is kept, e.g. 400d or 7 years; a column without one takes its table's", metavar="PERIOD"),
            Param("scrubbing", "how the personal data is scrubbed, e.g. hashed, truncated, removed", metavar="HOW"))
+TENANT = Param("tenant", "read it for this tenant: what holds for every tenant and for this one", mcp="tenant",
+               mcp_help="A tenant's key, e.g. acme. Reads a definition for that tenant: what holds for every tenant plus what holds for this one.")
 ENTRY = (Param("description"), Param("owner"), Param("tags", kind="list", nargs="+", default=[]))
 LINEAGE = (Param("derived_from", "what it is built from", kind="list", nargs="+", default=[], metavar="KEY"),)
 ROLE_CHOICES = ("reader", "editor", "importer", "admin")
@@ -619,29 +667,39 @@ def _ops() -> list[Operation]:
     from . import users
     return [
         # what is there: the MCP tools come in this order
-        Operation("find", "search tables, columns and projects", lambda c, query="", kind=None, layer=None, limit=50, retired=False:
-                  c.find(query, kind, layer, limit, retired=bool(retired)),
+        Operation("find", "search tables, columns and projects; a definition stands for its copies",
+                  lambda c, query="", kind=None, layer=None, limit=50, retired=False, tenant=None, copies=False:
+                  c.find(query, kind, layer, limit, retired=bool(retired), tenant=tenant, copies=bool(copies)),
                   (Param("query", kind="words", cli="positional", nargs="*", metavar="WORDS", http="q", mcp="query", default="",
                          mcp_help="Words every result must contain. Empty lists everything."),
                    Param("kind", choices=("table", "column", "project", "document", "term", "domain"), mcp="kind"),
                    Param("layer", mcp="layer", mcp_help="Only data of this layer, e.g. bronze, silver or gold."),
                    Param("limit", kind="int", default=50, mcp="limit", mcp_schema={"minimum": 1, "maximum": 200}),
-                   Param("retired", "include tables and columns no longer at their source", kind="bool")),
+                   Param("retired", "include tables and columns no longer at their source", kind="bool"),
+                   Param("tenant", "also say what this tenant has of each definition, and give the traps for it", mcp="tenant",
+                         mcp_help="A tenant's key, e.g. acme. Each definition then says what that tenant has of it (at_tenant), and its traps are the ones for that tenant."),
+                   Param("copies", "list every registered copy of a definition as itself", kind="bool", mcp="copies",
+                         mcp_help="List every registered copy as itself. Rarely needed: a definition stands for its copies.")),
                   cli="find", http="GET /v1/search", mcp="find_data", mcp_wrap="results", text=_find_text,
                   mcp_help="Search tables, columns and projects by the words in their name, description, definition, owner or tags. "
                            "Each result says its layer, its owner and how many projects use it. A result with known traps says them first, in "
                            "`traps`: ways it looks right and is not, such as a table that sounds like the one you want and holds something else. "
-                           "Read them before choosing it. Start here to find the right data."),
-        Operation("show", "one entry in full", lambda c, key: c.get(key), (KEY,), cli="show", http="GET /v1/entries/{key}", mcp="get_entry",
+                           "Read them before choosing it. A table deployed once per tenant is returned once, as its definition, with how many "
+                           "tenants have it (`tenants`); a copy is listed only when a project used it, and names its `definition` and `tenant`. "
+                           "Use tenants_for or get_entry with `tenant` for one tenant. Start here to find the right data."),
+        Operation("show", "one entry in full", lambda c, key, tenant=None: c.get(key, tenant), (KEY, TENANT), cli="show", http="GET /v1/entries/{key}", mcp="get_entry",
                   mcp_help="One table, column or project in full: its description and definition, what it is built from, what is built from "
                            "it, which projects use it, the code that defines it, and its history. For a table or column, `traps` comes first: "
                            "what documents say looks right about it and is not (a table's includes its columns'). `joins` are the joins "
-                           "someone measured on it, those that do not work first. Read both before writing a query."),
+                           "someone measured on it, those that do not work first. Read both before writing a query. A copy of a definition also "
+                           "has what its definition says, marked `from_definition`. A definition has `tenants`: how many tenants have it, the facts "
+                           "that differ by tenant rolled up (`rollups`), and where their columns differ (`schema`); pass `tenant` to read it for "
+                           "one tenant, with that tenant's facts merged in and its table path in `at_tenant`."),
         Operation("lineage", "what a table or column is built from, and what is built from it", lambda c, key, direction="both": c.lineage(key, direction),
                   (KEY, Param("direction", choices=("up", "down", "both"), default="both", mcp="direction")),
                   cli="lineage", http="GET /v1/entries/{key}/lineage", mcp="trace_lineage", text=_lineage_text,
                   mcp_help="Upstream: what a table or column is built from, back to source data. Downstream: everything a change to it reaches."),
-        Operation("documents", "the documents that describe a table, column or project", lambda c, key: c.documents(key), (KEY,),
+        Operation("documents", "the documents that describe a table, column or project", lambda c, key, tenant=None: c.documents(key, tenant), (KEY, TENANT),
                   cli="docs", http="GET /v1/entries/{key}/documents", mcp="documents_for", mcp_wrap="documents", text=_documents_text,
                   mcp_help="What documents (knowledge-base pages, findings, runbooks) say about a table, column or project, traps first: one "
                            "row per claim, with the page, its section, what it says, and the claim's kind in `claim` (trap: looks right and is "
@@ -649,12 +707,23 @@ def _ops() -> list[Operation]:
                            "untyped) and `severity`. A column also gets what pages say about its table. Says when the entry was redefined "
                            "after a page described it."),
         Operation("joins", "the joins someone measured on a table or through a column, those that do not work first",
-                  lambda c, key: _module("joins").for_entry(c, key), (KEY,),
+                  lambda c, key, tenant=None: _module("joins").for_entry(c, key, tenant), (KEY, TENANT),
                   cli="joins list", http="GET /v1/entries/{key}/joins", mcp="joins_for", mcp_wrap="joins", text=_joins_text,
                   mcp_help="The joins someone measured between a table (or through a column) and other tables: the column pairs, whether the "
                            "join works, the share of the left side's rows that matched, the tenant and date it was measured in, and the query. "
                            "Joins known not to work come first, with why. Check this before joining tables; a foreign key (in get_entry) "
-                           "is exact, these are evidence."),
+                           "is exact, these are evidence. A definition lists the joins measured for every tenant; pass `tenant` for one tenant's."),
+        Operation("tenants", "a definition's tenants: coverage, what differs between them rolled up, schema differences, then a row per tenant",
+                  lambda c, key, tenant=None, limit=100: c.tenants(key, tenant, limit),
+                  (KEY, Param("tenant", "only this tenant's row", mcp="tenant", mcp_help="Only this tenant's row, e.g. acme."),
+                   Param("limit", "how many tenants to list", kind="int", default=100, mcp="limit", mcp_schema={"minimum": 1, "maximum": 5000})),
+                  cli="tenants", http="GET /v1/entries/{key}/tenants", mcp="tenants_for", text=_tenants_text,
+                  mcp_help="The tenants of a definition: a table deployed once per tenant. `tenants` is how many have it and `coverage` what their "
+                           "data spans. `rollups` are the facts that differ by tenant, one row each: a measured number as its range and median, "
+                           "the same trap once with the tenants it holds for, joins with the range of their match rate. `schema.differences` "
+                           "says which tenants lack a column of the definition or have an extra one: check it before a query that spans "
+                           "tenants. `rows` lists tenants, those with something to say first, each with its table `path`, row count, dates, and "
+                           "the claims and joins that are of it. Pass `tenant` for one."),
         Operation("used_by", "which projects depend on a table or column", lambda c, key: c.used_by(key), (KEY,),
                   cli="used-by", http="GET /v1/entries/{key}/used-by", mcp="used_by", text=_used_by_text,
                   mcp_help="Which projects depend on a table or column: directly, through its table or columns, or through data built from it. "
@@ -692,12 +761,13 @@ def _ops() -> list[Operation]:
                                      + "".join(f"\n    {short(c['key'])}: {c['change']} [{c['severity']}]" for c in i["changes"][:5])
                                      + "".join(f"\n    {short(t['entry'])}: {t['test']} {t['status']}" for t in i.get("failing", [])) for i in r]
                   or ["Every project uses data as it is defined now, still at its source and passing its tests."]),
-        Operation("tables", "every table, with its columns and users counted", lambda c, layer=None, system=None, retired=False, sort="key":
-                  c.tables(layer, system, retired=bool(retired), sort=sort),
-                  (Param("layer"), Param("system"), Param("retired", kind="bool"), Param("sort", choices=("key", "reads"), default="key")),
+        Operation("tables", "every table, with its columns and users counted; a definition stands for its copies",
+                  lambda c, layer=None, system=None, retired=False, sort="key", copies=False: c.tables(layer, system, retired=bool(retired), sort=sort, copies=bool(copies)),
+                  (Param("layer"), Param("system"), Param("retired", kind="bool"), Param("sort", choices=("key", "reads"), default="key"),
+                   Param("copies", "list every registered copy of a definition as itself", kind="bool")),
                   cli="tables", http="GET /v1/tables",
                   text=lambda r, p: [f"{t['key']}" + (f"  [{t['layer']}]" if t.get("layer") else "") + f"  {_count(t['columns'], 'column')}"
-                                     + (f", used by {t['used_by']}" if t.get("used_by") else "") + (f", {t['reads']} reads" if t.get("reads") else "")
+                                     + (f", used by {t['used_by']}" if t.get("used_by") else "") + (f", {t['reads']} reads" if t.get("reads") else "") + _stands(t)
                                      + ("  (retired)" if t.get("retired") else "") for t in r] or ["No table is registered."]),
         Operation("projects", "every project, and what changed after it used it", lambda c: c.projects(), cli="projects", http="GET /v1/projects",
                   text=lambda r, p: [f"{x['key']}  uses {x['uses']}" + (f", {x['changed_since_used']} changed since" if x["changed_since_used"] else "")
@@ -806,10 +876,11 @@ def _ops() -> list[Operation]:
         Operation("instances", "say which tables are copies of a definition table, by patterns over their paths",
                   lambda c, key, patterns=None: c.set_instances(key, patterns or []),
                   (Param("key", "the definition table, e.g. core.sales.daily_totals", cli="positional", metavar="DEFINITION", required=True),
-                   Param("patterns", "globs over table paths, e.g. 't-*.sales.daily_totals'; none clears them", kind="list", cli="positional", nargs="*",
-                         metavar="PATTERN")),
+                   Param("patterns", "globs over table paths, e.g. 't-*.sales.daily_totals', or with the tenant's part named, 't-{tenant}.sales.daily_totals', "
+                                     "so each copy knows its tenant; none clears them", kind="list", cli="positional", nargs="*", metavar="PATTERN")),
                   role="editor", cli="instances", http="POST /v1/entries/{key}/instances",
-                  text=lambda r, p: _revision(r) + ([f"  copy: {link['to']}" for link in r["links"] if link["relation"] == "instance_of"] or ["  no table matches yet"])),
+                  text=lambda r, p: _revision(r) + ([f"  copy: {link['to']}" + (f"  (tenant {link['tenant']})" if link.get("tenant") else "")
+                                                     for link in r["links"] if link["relation"] == "instance_of"] or ["  no table matches yet"])),
         Operation("rely", "record that a model version relied on documents, such as a finding, at the revision it was trained on",
                   lambda c, name, version, documents, why=None: c.rely(name, version, documents, why),
                   (Param("name", cli="positional", metavar="MODEL", required=True), Param("version", required=True),
@@ -907,12 +978,19 @@ def _ops() -> list[Operation]:
                    Param("quality", "data-quality results as JSON Lines: entry, test, status, failures, observed_at, run, kind, message", metavar="FILE"),
                    Param("dbt_tests", "dbt test results: a target folder with run_results.json and manifest.json", metavar="PATH"),
                    Param("source", "with --quality: where the results come from, such as great_expectations (default: quality)"),
+                   Param("coverage", "which tenants have a definition's table, as a JSON list or JSON Lines, one copy each: table, rows, first, last, "
+                                     "columns (and tenant or definition, when the definition's pattern does not say)", metavar="FILE"),
+                   Param("definition", "with --coverage: the definition table every row is a copy of", metavar="TABLE"),
+                   Param("replace", "with --coverage: the listing is complete, so remove the tenants it leaves out of the definitions it names", kind="bool"),
                    Param("dialect", "with --sql-definitions: the SQL dialect, as sqlglot names it (default: bigquery)", default="bigquery"),
                    Param("project", "with --bigquery: the project the API calls are made from (default: your credentials' project)")),
                   role="importer", cli="import", text=_import_text, here=_import_here,
                   failed=lambda r, p: bool(p.get("dry_run") and r["unresolved"])),
         Operation("record_quality", "keep data-quality results (importer)", lambda c, source, results: _module("quality").record(c, results, source),
                   (Param("source", required=True), Param("results", kind="any", required=True)), role="importer", http="POST /v1/quality"),
+        Operation("record_coverage", "keep which tenants have a definition's table, from a listing (importer)",
+                  lambda c, rows, definition=None, replace=False: _module("tenants").record_coverage(c, rows, definition, bool(replace)),
+                  (Param("rows", kind="any", required=True), Param("definition"), Param("replace", kind="bool")), role="importer", http="POST /v1/coverage"),
         Operation("sync", "the query jobs a BigQuery project ran since the last sync", _sync,
                   (Param("project", "the project the jobs ran in, which may differ from where the tables live", required=True),
                    Param("backfill", "how far back the first sync reads (default: 7d)", default="7d", metavar="SPAN"),

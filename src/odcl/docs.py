@@ -15,6 +15,7 @@ A page says what it describes in its frontmatter, so its body stays as it is:
         - key: table:warehouse.sales.orders_summary
           kind: trap                  # optional: trap | vocab | stat | coverage
           severity: high              # optional, with a kind: high | medium | low
+          tenant: acme                # optional, with a kind: the tenant it holds for, when not every one
           says: "Looks like every order, but holds only the web channel"
       joins:
         - on: ["warehouse.sales.orders.status_code = warehouse.ref.status_lookup.code"]
@@ -211,7 +212,8 @@ def read_page(catalog: Catalog, file: Path, named_by: Path, repo_url: str | None
         if section and str(section) not in anchors and targets:
             unresolved.append(f"section {section} of {item.get('key') or item.get('pattern')}")
         describes += [{"key": t, "section": str(section) if section else None, "says": str(says).strip() if says else None,
-                       "kind": item.get("kind"), "severity": item.get("severity")} for t in targets]
+                       "kind": item.get("kind"), "severity": item.get("severity"),
+                       **{f: item[f] for f in ("tenant", "value", "measure") if item.get(f) is not None}} for t in targets]
     from .joins import pairs
     joins = []
     for item in block.get("joins") or []:
