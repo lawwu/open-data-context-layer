@@ -51,7 +51,8 @@ def test_a_page_describes_entries_by_key_with_a_section_and_what_it_says(catalog
 
     [documented] = catalog.get(STATUS)["documents"]
     assert documented | {} == {"document": PAGE, "title": "Order status codes", "doc_kind": "reference", "section": "status-codes",
-                               "says": "Closed = status_code IN ('C', 'X')", "through": STATUS, "changed_since": False}
+                               "says": "Closed = status_code IN ('C', 'X')", "claim": None, "severity": None, "through": STATUS,
+                               "changed_since": False}
     # a column also shows the documents that describe its table
     through_table = [d for d in catalog.get("column:warehouse.sales.orders.amount")["documents"] if d["document"] == PAGE]
     assert through_table[0]["through"] == "table:warehouse.sales.orders"
