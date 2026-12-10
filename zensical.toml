@@ -19,6 +19,7 @@ nav = [
   { "Models and runs" = "models-and-runs.md" },
   { "Serving, the web page and sign-in" = "serving.md" },
   { "For agents and from Python" = "agents-and-python.md" },
+  { "Exporting" = "exporting.md" },
   { "Working with several people" = "working-with-several-people.md" },
   { "Developing and releases" = "developing.md" },
   { "Implementation plan" = "implementation-plan.md" },

@@ -21,6 +21,11 @@ Run `odcl migrate` after upgrading (migration 0020).
     kept current by `odcl sync bigquery-jobs`.
 - Changed: reads are counted by whole UTC days. "The last 30 days" is today and the 30 days before it, where it was
   the last 720 hours, and a script that runs past midnight UTC counts on both days.
+- `odcl export okf DIR [--copies]` writes the catalog as an [Open Knowledge Format](https://okf.md/spec/) bundle, version 0.3: a
+  Markdown file with YAML frontmatter for each table (its columns under `# Schema`, its traps, joins and lineage), project,
+  glossary term, domain and document, and an `index.md` in every folder. The same catalog gives the same bytes, so the folder
+  diffs in git. The export goes one way, and leaves out what the format has no place for: history, pinned revisions, what
+  holds for one tenant, measurements, quality results and runs. See [Exporting](docs/exporting.md).
 
 ## 0.6.0 (2026-12-10)
 
