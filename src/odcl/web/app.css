@@ -195,3 +195,16 @@ dialog.palette::backdrop { background: rgba(0, 0, 0, 0.35); }
 .palette-foot { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 8px 14px; border-top: 1px solid var(--grid); font-size: 12px; }
 kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; border: 1px solid var(--axis); border-radius: 4px; padding: 0 5px; margin-right: 3px; color: var(--ink-2); }
 @media (max-width: 640px) { .palette-body { grid-template-columns: 1fr; } .palette-list { border-right: 0; min-height: 0; max-height: 38vh; } dialog.palette { margin-top: 4vh; max-height: 90vh; } }
+
+/* known traps and measured joins */
+.status.claim { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink-2); }
+.traps { border: 1px solid var(--ring); border-left: 4px solid var(--critical); border-radius: 10px; background: var(--surface); padding: 12px 16px; margin: 0 0 16px; }
+.traps h2 { margin: 0 0 6px; font-size: 15px; }
+.traps ul { list-style: none; margin: 0; padding: 0; }
+.traps li { padding: 8px 0; border-top: 1px solid var(--grid); }
+.traps li:first-child { border-top: 0; }
+.traps .says { font-weight: 550; }
+.traps .muted { font-size: 13px; margin-top: 2px; }
+.results p.trap-line, .trap-line { color: var(--ink); margin: 4px 0 0; }
+td details { margin-top: 4px; }
+td details pre { margin-top: 4px; padding: 8px 10px; background: var(--page); border-radius: 8px; font-size: 12.5px; }

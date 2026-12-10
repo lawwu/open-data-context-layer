@@ -320,9 +320,15 @@ def _propose_manifest(catalog, pipeline_run, trainer=None, loader=None, loader_o
 
 
 # ---- what a person reads on the command line --------------------------------------------------------------------
+def _trap(t: dict, asked: str | None = None) -> str:
+    return (f"trap ({t['severity'] or 'medium'}): {t['says']}" + (f"  (about {short(t['on'])})" if asked and t["on"] != asked else "")
+            + f"  [{short(t['document'])}" + (f"#{t['section']}" if t["section"] else "") + "]")
+
+
 def _find_text(result, params):
     return [f"{r['key']}" + (f"  [{r['layer']}]" if r.get("layer") else "") + (f"  used by {r['used_by']}" if r.get("used_by") else "")
-            + ("  (retired)" if r.get("retired") else "") + (f"\n    {r['description']}" if r["description"] else "") for r in result] or ["Nothing found."]
+            + ("  (retired)" if r.get("retired") else "") + "".join(f"\n    ! {_trap(t, r['key'])}" for t in r.get("traps") or [])
+            + (f"\n    {r['description']}" if r["description"] else "") for r in result] or ["Nothing found."]
 
 
 def _lineage_text(result, params):
@@ -335,9 +341,22 @@ def _lineage_text(result, params):
 
 def _documents_text(result, params):
     asked = short(params["key"]).lower()
-    return [f"{d['document']}" + (f"  #{d['section']}" if d["section"] else "") + (f"  {d['says']}" if d["says"] else "")
+    return [f"{d['document']}" + (f"  #{d['section']}" if d["section"] else "")
+            + (f"  {d['claim']}" + (f" ({d['severity'] or 'medium'})" if d["claim"] == "trap" or d["severity"] else "") + ":" if d["claim"] else "")
+            + (f"{' ' if d['claim'] else '  '}{d['says']}" if d["says"] else "")
             + (f"  (about {d['through']})" if short(d["through"]) != asked else "") + ("  (redefined since the page described it)" if d["changed_since"] else "")
             for d in result] or ["No document describes this."]
+
+
+def _join_line(j: dict) -> str:
+    return (f"{'works' if j['works'] else 'FAILS'}  " + " and ".join(f"{short(p['left'])} = {short(p['right'])}" for p in j["on"])
+            + (f"  {j['match_rate']:.1%} matched" if j["match_rate"] is not None else "") + (f"  tenant {j['tenant']}" if j["tenant"] else "")
+            + (f"  measured {j['measured']}" if j["measured"] else "") + (f"  [{short(j['document'])}]" if j["document"] else f"  [{j['recorded_by']}, join {j['id']}]")
+            + ("  (a column was redefined since)" if j["changed_since"] else "") + (f"\n    {j['says']}" if j["says"] else ""))
+
+
+def _joins_text(result, params):
+    return [_join_line(j) for j in result] or ["No join has been measured here."]
 
 
 def _used_by_text(result, params):
@@ -584,19 +603,32 @@ def _ops() -> list[Operation]:
                    Param("retired", "include tables and columns no longer at their source", kind="bool")),
                   cli="find", http="GET /v1/search", mcp="find_data", mcp_wrap="results", text=_find_text,
                   mcp_help="Search tables, columns and projects by the words in their name, description, definition, owner or tags. "
-                           "Each result says its layer, its owner and how many projects use it. Start here to find the right data."),
+                           "Each result says its layer, its owner and how many projects use it. A result with known traps says them first, in "
+                           "`traps`: ways it looks right and is not, such as a table that sounds like the one you want and holds something else. "
+                           "Read them before choosing it. Start here to find the right data."),
         Operation("show", "one entry in full", lambda c, key: c.get(key), (KEY,), cli="show", http="GET /v1/entries/{key}", mcp="get_entry",
                   mcp_help="One table, column or project in full: its description and definition, what it is built from, what is built from "
-                           "it, which projects use it, the code that defines it, and its history."),
+                           "it, which projects use it, the code that defines it, and its history. For a table or column, `traps` comes first: "
+                           "what documents say looks right about it and is not (a table's includes its columns'). `joins` are the joins "
+                           "someone measured on it, those that do not work first. Read both before writing a query."),
         Operation("lineage", "what a table or column is built from, and what is built from it", lambda c, key, direction="both": c.lineage(key, direction),
                   (KEY, Param("direction", choices=("up", "down", "both"), default="both", mcp="direction")),
                   cli="lineage", http="GET /v1/entries/{key}/lineage", mcp="trace_lineage", text=_lineage_text,
                   mcp_help="Upstream: what a table or column is built from, back to source data. Downstream: everything a change to it reaches."),
         Operation("documents", "the documents that describe a table, column or project", lambda c, key: c.documents(key), (KEY,),
                   cli="docs", http="GET /v1/entries/{key}/documents", mcp="documents_for", mcp_wrap="documents", text=_documents_text,
-                  mcp_help="The documents (knowledge-base pages, findings, runbooks) that describe a table, column or project, with the section "
-                           "of each page and what it says. A column also gets the pages that describe its table. Says when the entry was redefined "
+                  mcp_help="What documents (knowledge-base pages, findings, runbooks) say about a table, column or project, traps first: one "
+                           "row per claim, with the page, its section, what it says, and the claim's kind in `claim` (trap: looks right and is "
+                           "not; vocab: what a value or word means; stat: a measured number; coverage: how much of the data it holds; null: "
+                           "untyped) and `severity`. A column also gets what pages say about its table. Says when the entry was redefined "
                            "after a page described it."),
+        Operation("joins", "the joins someone measured on a table or through a column, those that do not work first",
+                  lambda c, key: _module("joins").for_entry(c, key), (KEY,),
+                  cli="joins list", http="GET /v1/entries/{key}/joins", mcp="joins_for", mcp_wrap="joins", text=_joins_text,
+                  mcp_help="The joins someone measured between a table (or through a column) and other tables: the column pairs, whether the "
+                           "join works, the share of the left side's rows that matched, the tenant and date it was measured in, and the query. "
+                           "Joins known not to work come first, with why. Check this before joining tables; a foreign key (in get_entry) "
+                           "is exact, these are evidence."),
         Operation("used_by", "which projects depend on a table or column", lambda c, key: c.used_by(key), (KEY,),
                   cli="used-by", http="GET /v1/entries/{key}/used-by", mcp="used_by", text=_used_by_text,
                   mcp_help="Which projects depend on a table or column: directly, through its table or columns, or through data built from it. "
@@ -727,6 +759,24 @@ def _ops() -> list[Operation]:
                    Param("columns", "the referenced column(s); none clears them", kind="list", cli="positional", nargs="*", metavar="COLUMN")),
                   role="editor", cli="references", http="POST /v1/entries/{key}/references",
                   text=lambda r, p: _revision(r) + [f"  references {link['to']}" for link in r["links"] if link["relation"] == "references"]),
+        Operation("join_record", "record a join someone measured, or one that does not work",
+                  lambda c, on, fails=False, match_rate=None, tenant=None, query=None, measured=None, says=None:
+                  _module("joins").record(c, on, works=not fails, match_rate=match_rate, tenant=tenant, query=query, measured=measured, says=says),
+                  (Param("on", "the column pairs, each written left=right, e.g. sales.orders.customer_id=crm.customers.id", kind="list", cli="positional",
+                         nargs="+", metavar="LEFT=RIGHT", required=True, mcp="on", mcp_help="Column pairs, each \"left = right\" with full column names."),
+                   Param("fails", "the join does not work", kind="bool", mcp="fails", mcp_help="True for a join that does not work."),
+                   Param("match_rate", "the share of the left side's rows that found a match: 0 to 1, or a percentage", cli="--rate", metavar="RATE", mcp="match_rate",
+                         mcp_help="Share of the left side's rows that found a match, 0 to 1 as a string, or a percentage like 97%."),
+                   Param("tenant", "where it was measured, when tables are kept per tenant", mcp="tenant", mcp_help="Where it was measured."),
+                   Param("query", "the SQL that measured it", mcp="query", mcp_help="The SQL that measured it."),
+                   Param("measured", "the date it was measured (default: today)", metavar="DATE", mcp="measured", mcp_help="ISO date; default today."),
+                   Param("says", "one line: why it fails, or what to join on instead", mcp="says", mcp_help="One line: why it fails, or what to know.")),
+                  role="editor", cli="joins record", http="POST /v1/joins", mcp="record_join", text=lambda r, p: [_join_line(r)],
+                  mcp_help="Record a join you measured between two tables, or one you found does not work, so the next query does not repeat "
+                           "the mistake: the column pairs, the match rate, where and when, and the query that measured it."),
+        Operation("join_retract", "take back a join recorded by hand", lambda c, join: _module("joins").retract(c, join),
+                  (Param("join", "its number, as `odcl joins list` shows it", kind="int", cli="positional", metavar="JOIN", required=True),),
+                  role="editor", cli="joins retract", http="POST /v1/joins/{join}/retract", text=lambda r, p: [f"join {r['join']} retracted"]),
         Operation("instances", "say which tables are copies of a definition table, by patterns over their paths",
                   lambda c, key, patterns=None: c.set_instances(key, patterns or []),
                   (Param("key", "the definition table, e.g. core.sales.daily_totals", cli="positional", metavar="DEFINITION", required=True),
@@ -891,6 +941,7 @@ GROUPS = {  # the command line's groups of commands, and what each is for
     "domain": "add or change a domain: a part of the business that owns data, projects and terms",
     "explain": "where something came from, as recorded",
     "history": "the query jobs that read or wrote something",
+    "joins": "the joins someone measured between tables, and the ones that do not work",
     "privacy": "which tables and columns hold personal data, their data category and retention",
     "propose": "draft something for a person to review before it is imported",
     "record": "record a dataset version that is not a BigQuery snapshot",
