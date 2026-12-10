@@ -213,11 +213,39 @@ function tenantsSection(entry) {
 }
 
 function sourceOf(item) {
+  if (!item.document && item.source) return h("span", {}, item.source === "bigquery" ? "BigQuery requires it" : `from ${item.source}`);
   return item.document ? [entryLink(item.document, item.title || short(item.document)), item.section ? [" ", h("code", { class: "muted" }, `#${item.section}`)] : null] : null;
 }
 
 function joinColumns(on) {
   return on.map((p, n) => [n ? h("span", { class: "muted" }, " and ") : null, entryLink(p.left, short(p.left)), " = ", entryLink(p.right, short(p.right))]);
+}
+
+// What was last measured of a table: how much it holds and how fresh it is. Absent is unknown, never zero.
+function bytesText(n) {
+  if (n === null || n === undefined) return null;
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let value = n, unit = 0;
+  while (value >= 1000 && unit < units.length - 1) { value /= 1000; unit += 1; }
+  return `${unit === 0 || value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function measuredLine(m) {
+  if (!m) return null;
+  return [m.rows !== null && m.rows !== undefined ? `${m.rows.toLocaleString()} rows` : null, bytesText(m.bytes), m.modified ? `modified ${m.modified.slice(0, 10)}` : null].filter(Boolean).join(" · ") || null;
+}
+
+function measuredFacts(m) {
+  if (!m) return [];
+  const physical = m.storage && m.storage.total_physical;
+  return [
+    ["Rows", m.rows !== null ? m.rows.toLocaleString() : null],
+    ["Size", m.bytes !== null ? [bytesText(m.bytes), physical !== undefined && physical !== null ? h("span", { class: "muted" }, ` (${bytesText(physical)} stored)`) : null] : null],
+    ["Data last modified", m.modified ? when(m.modified) : null],
+    ["Partitions", m.partitions !== null ? m.partitions.toLocaleString() : null],
+    ["Expires", m.expires ? [h("span", { class: "status warning" }, "△ the table is deleted"), " ", when(m.expires)] : null],
+    ["Measured", [when(m.checked_at), h("span", { class: "muted" }, ` · from ${m.source}`)]],
+  ];
 }
 
 // The first thing on a table's or column's page: what to know before querying it.
@@ -593,7 +621,8 @@ async function searchPage(params) {
     results.length ? h("ul", { class: "results" }, results.map((r) => h("li", {},
       h("div", {}, kindBadge(r.kind), " ", h("a", { class: "title", href: entryHref(r.key) }, r.title),
         r.layer ? h("span", { class: "muted" }, ` · ${r.layer}`) : null, r.dtype ? h("span", { class: "muted" }, ` · ${r.dtype}`) : null,
-        r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, standsNote(r), r.retired ? [" ", retiredBadge()] : null),
+        r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, standsNote(r),
+        measuredLine(r.measured) ? h("span", { class: "muted" }, ` · ${measuredLine(r.measured)}`) : null, r.retired ? [" ", retiredBadge()] : null),
       (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t),
         t.on !== r.key ? h("span", { class: "muted" }, ` · about ${t.on.split(".").pop()}`) : null)),
       r.description ? h("p", {}, r.description) : null))) : h("p", { class: "muted" }, "Nothing matches every word."));
@@ -640,6 +669,7 @@ async function entryPage(key, params = new URLSearchParams()) {
       ["Domain", (entry.domain || []).length ? entry.domain.map((d) => entryLink(d.key, d.title)) : null],
       ["Personal data", fromDefinition("pii", entry.pii === true ? "yes" : entry.pii === false ? "no" : null)], ["Scrubbing", fromDefinition("scrubbing", entry.scrubbing)],
       ["Data category", fromDefinition("data_category", entry.data_category)], ["Retention", fromDefinition("retention", entry.retention)],
+      ...measuredFacts(entry.measured),
       ["Revision", [`${entry.revision} by ${entry.registered_by}, `, when(entry.at)]],
       ["Sources", sources(entry.source)],
     ])),
@@ -1019,10 +1049,12 @@ async function tablesPage(params) {
       select("System", system, choices("system"), (v) => go({ system: v })),
       select("Order", sort, [["", "by name"], ["reads", "most read first"]], (v) => go({ sort: v })), h("span", { class: "muted" }, plural(shown.length, "table"))),
     shown.length ? h("table", {},
-      h("thead", {}, h("tr", {}, ["Table", "Layer", "System", "Columns", "Used by", "Reads (30d)", "Changed"].map((x, i) => h("th", { scope: "col", class: i >= 3 && i <= 5 ? "num" : null }, x)))),
+      h("thead", {}, h("tr", {}, ["Table", "Layer", "System", "Columns", "Rows", "Size", "Used by", "Reads (30d)", "Changed"].map((x, i) => h("th", { scope: "col", class: i >= 3 && i <= 7 ? "num" : null }, x)))),
       h("tbody", {}, shown.map((t) => h("tr", {},
         h("td", {}, entryLink(t.key, t.title), standsNote(t), t.description ? h("div", { class: "muted" }, t.description.length > 140 ? `${t.description.slice(0, 140)}…` : t.description) : null),
         h("td", {}, t.layer || ""), h("td", {}, t.system || ""), h("td", { class: "num" }, String(t.columns)),
+        h("td", { class: "num", title: t.measured && t.measured.modified ? `Data last modified ${t.measured.modified.slice(0, 10)}` : null }, t.measured && t.measured.rows !== null ? t.measured.rows.toLocaleString() : "—"),
+        h("td", { class: "num" }, (t.measured && bytesText(t.measured.bytes)) || "—"),
         h("td", { class: "num" }, t.used_by ? plural(t.used_by, "project") : "—"), h("td", { class: "num" }, t.reads ? t.reads.toLocaleString() : "—"),
         h("td", {}, when(t.changed))))))
       : h("p", { class: "muted" }, all.length ? "No table matches these filters." : "No table is registered yet."));

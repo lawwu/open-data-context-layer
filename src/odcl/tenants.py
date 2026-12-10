@@ -431,28 +431,33 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
 
 
 # ---- coverage: which tenants have a definition's table ------------------------------------------------------------
-def read_listing(path: str) -> list[dict]:
-    """A coverage listing from a file: a JSON list of rows, or JSON Lines."""
+def read_listing(path: str, what: str = "coverage") -> list[dict]:
+    """A listing from a file: a JSON list of rows, JSON Lines, or JSON objects one after another, as a loop of
+    `sounding describe` prints them. `sounding export` prints JSON Lines."""
     file = Path(path).expanduser()
-    require(file.is_file(), "coverage", f"{path} is not a file")
+    require(file.is_file(), what, f"{path} is not a file")
     content = file.read_text(encoding="utf-8")
-    try:
-        out = json.loads(content) if content.lstrip().startswith("[") else [json.loads(line) for line in content.splitlines() if line.strip()]
+    out, decoder, at = [], json.JSONDecoder(), 0
+    try:  # one value after another, however they are laid out: a list, a line each, or objects printed one after the other
+        while (at := len(content) - len(content[at:].lstrip())) < len(content):
+            value, at = decoder.raw_decode(content, at)
+            out += value if isinstance(value, list) else [value]
     except json.JSONDecodeError as e:
-        raise CatalogError("coverage", f"{file.name} is not a JSON list or JSON Lines: {e.msg} at line {e.lineno}") from None
-    require(out, "coverage", f"{path} lists nothing")
+        raise CatalogError(what, f"{file.name} is not a JSON list, JSON Lines or JSON objects one after another: {e.msg} at line {e.lineno}") from None
+    require(out, what, f"{path} lists nothing")
     return out
 
 
 def _column_names(value, where: str) -> list[str] | None:
-    """A copy's column names as a listing gives them: names, or objects with a name, or an object keyed by name."""
+    """A copy's column names as a listing gives them: names, or objects with a name (or a `path`, as Sounding says
+    it), or an object keyed by name."""
     if value is None:
         return None
     if isinstance(value, dict):
         value = list(value)
-    require(isinstance(value, list) and len(value) <= 5000 and all(isinstance(c, str) or (isinstance(c, dict) and c.get("name")) for c in value),
+    require(isinstance(value, list) and len(value) <= 5000 and all(isinstance(c, str) or (isinstance(c, dict) and (c.get("name") or c.get("path"))) for c in value),
             "coverage", f"{where}: columns is a list of column names")
-    return sorted({str(c["name"] if isinstance(c, dict) else c).strip().lower() for c in value})
+    return sorted({str((c.get("name") or c["path"]) if isinstance(c, dict) else c).strip().lower() for c in value})
 
 
 def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None = None, replace: bool = False) -> dict:
@@ -460,7 +465,8 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
 
         {"table": "t-acme.hr.pay_lines", "rows": 1204551, "first": "2023-01-02", "last": "2026-12-08", "columns": ["tenant_id", "pay_code"]}
 
-    `table` is the copy's path. The definition is the one whose pattern matches it, and the tenant what the
+    A table as `sounding export` prints it is a row too (`fqn`, `num_rows`, `columns` with a `path` each,
+    `harvested_at`), so a harvest fills the listing in. `table` is the copy's path. The definition is the one whose pattern matches it, and the tenant what the
     pattern's {tenant} part gives; a row can name either itself (`definition`, `tenant`), and `definition` here
     names it for every row. `rows`, `first` and `last` (the dates the data spans), `columns` and `observed_at` are
     all optional. A row is the latest observation of that definition and tenant. A row whose definition or tenant
@@ -474,7 +480,7 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
     wanted, unresolved = {}, []
     for n, r in enumerate(rows, 1):
         where = f"row {n}"
-        path = str(r.get("table") or r.get("path") or "").strip().lower().removeprefix("table:") or None
+        path = str(r.get("table") or r.get("path") or r.get("fqn") or "").strip().lower().removeprefix("table:") or None
         require(path is None or PATH.match(path), "coverage", f"{where}: {path} is not a table path")
         named, tenant = r.get("definition") or definition, clean(r.get("tenant"))
         if named:
@@ -495,11 +501,11 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
         if not tenant:
             unresolved.append(f"{path or named} (no tenant: give one, or a {TENANT} part in the definition's pattern)")
             continue
-        count = r.get("rows")
+        count = r["rows"] if r.get("rows") is not None else r.get("num_rows")
         require(count is None or (isinstance(count, int) and not isinstance(count, bool) and count >= 0), "coverage", f"{where}: rows is a count")
         first, last = _day(r.get("first")), _day(r.get("last"))
         require(not (first and last) or first <= last, "coverage", f"{where}: first is after last")
-        seen = r.get("observed_at")
+        seen = r.get("observed_at") or r.get("harvested_at")
         try:
             seen = datetime.fromisoformat(str(seen).replace("Z", "+00:00")) if seen else None
         except ValueError:

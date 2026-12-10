@@ -8,6 +8,7 @@ MCP tools answer. It runs on the standard library's threaded HTTP server, with o
     GET  /v1/entries/{key}?tenant=               one entry in full; a definition read for one tenant with tenant=
     GET  /v1/entries/{key}/diff?since=&until=    what changed, each change labelled cosmetic, additive, semantic or breaking
     GET  /v1/entries/{key}/graph?direction=&depth=&projects=&level=   lineage as nodes and every edge, for the explorer
+    GET  /v1/entries/{key}/measurements?limit=   a table's rows, size and freshness, the newest reading first
     GET  /v1/entries/{key}/quality?at=           the newest result of each data-quality test, as of a time
     GET  /v1/glossary?domain=                    every glossary term
     GET  /v1/popular?since=30d&limit=            the tables most read by query jobs

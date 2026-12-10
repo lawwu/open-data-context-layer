@@ -226,7 +226,7 @@ def _history(catalog, table, since="7d", patterns=False, limit=100):
     return catalog.table_history(table, span(since), bool(patterns), limit)
 
 
-IMPORT_FROM = ("dbt", "bigquery", "postgres", "dataform", "vertex_manifest", "openlineage", "docs", "sql_definitions", "quality", "dbt_tests", "coverage")
+IMPORT_FROM = ("dbt", "bigquery", "postgres", "dataform", "vertex_manifest", "openlineage", "docs", "sql_definitions", "quality", "dbt_tests", "coverage", "measurements")
 
 
 def _import_here(a: dict):
@@ -244,11 +244,13 @@ def _import(catalog, **a):
     _import_here(a)  # the same checks of what goes with what
     require(sum(map(bool, (a[k] for k in IMPORT_FROM))) == 1,
             "import", "Import from one place: --dbt PATH, --bigquery TABLE..., --postgres URL, --dataform INVOCATION, --vertex-manifest PATH, "
-                      "--openlineage FILE, --docs PATH..., --sql-definitions FILE, --quality FILE, --dbt-tests PATH or --coverage FILE")
+                      "--openlineage FILE, --docs PATH..., --sql-definitions FILE, --quality FILE, --dbt-tests PATH, --coverage FILE or --measurements FILE")
     require(a["coverage"] or not (a["definition"] or a["replace"]), "import", "--definition and --replace go with --coverage")
     if a["coverage"]:
         tenants = _module("tenants")
         return tenants.record_coverage(catalog, tenants.read_listing(a["coverage"]), definition=a["definition"], replace=bool(a["replace"]))
+    if a["measurements"]:
+        return _module("measurements").record(catalog, _module("tenants").read_listing(a["measurements"], "measurements"), a["source"] or "measurements")
     if a["quality"] or a["dbt_tests"]:
         quality = _module("quality")
         return quality.record(catalog, quality.read_jsonl(a["quality"]) if a["quality"] else quality.dbt_results(a["dbt_tests"]),
@@ -348,7 +350,8 @@ def _at(t: dict) -> str:
 
 def _trap(t: dict, asked: str | None = None) -> str:
     return (f"trap ({t['severity'] or 'medium'}){_at(t)}: {t['says']}" + (f"  (about {short(t['on'])})" if asked and t["on"] != asked else "")
-            + f"  [{short(t['document'])}" + (f"#{t['section']}" if t["section"] else "") + "]" + ("  (from the definition)" if t.get("from_definition") else ""))
+            + (f"  [{short(t['document'])}" + (f"#{t['section']}" if t["section"] else "") + "]" if t["document"] else f"  [{t.get('source') or 'its source'}]")
+            + ("  (from the definition)" if t.get("from_definition") else ""))
 
 
 def _stands(r: dict) -> str:
@@ -359,9 +362,23 @@ def _stands(r: dict) -> str:
     return f"  (copy of {short(r['definition'])}" + (f" for {r['tenant']}" if r.get("tenant") else "") + ")" if r.get("definition") else ""
 
 
+def _measured(m) -> str:
+    return _module("measurements").line(m)
+
+
+def _measurements_text(result, params):
+    if not result["measured"]:
+        return [f"{result['key']}  nothing measured yet: `odcl import --bigquery` keeps it, or `odcl import --measurements FILE`"]
+    return [f"{result['key']}  {_measured(result['measured'])}"] + [
+        f"  {r['observed_at'][:10]}  {_measured(r) or 'nothing known'}" + (f"  {_count(r['partitions'], 'partition')}" if r["partitions"] is not None else "")
+        + (f"  expires {r['expires'][:10]}" if r["expires"] else "") + f"  [{r['source']}]" for r in result["history"]] + (
+        ["  ... and earlier: --limit shows more"] if result["more"] else [])
+
+
 def _find_text(result, params):
     return [f"{r['key']}" + (f"  [{r['layer']}]" if r.get("layer") else "") + (f"  used by {r['used_by']}" if r.get("used_by") else "")
-            + _stands(r) + ("  (retired)" if r.get("retired") else "") + "".join(f"\n    ! {_trap(t, r['key'])}" for t in r.get("traps") or [])
+            + _stands(r) + ("  (retired)" if r.get("retired") else "") + (f"  {_measured(r['measured'])}" if r.get("measured") else "")
+            + "".join(f"\n    ! {_trap(t, r['key'])}" for t in r.get("traps") or [])
             + (f"\n    {r['description']}" if r["description"] else "") for r in result] or ["Nothing found."]
 
 
@@ -512,6 +529,9 @@ def _import_text(result, params):
         return [f"{_count(result['added'] + result['changed'] + result['unchanged'], 'tenant')}: {result['added']} added, {result['changed']} changed, "
                 f"{result['unchanged']} unchanged" + (f", {result['removed']} removed" if params.get("replace") else "")] + [
             f"  not kept: {u}" for u in result["unresolved"]]
+    if params.get("measurements"):
+        return [f"{_count(result['added'] + result['unchanged'], 'table')} measured: {result['added']} changed, {result['unchanged']} as before"
+                + (f", {result['empty']} with nothing known" if result["empty"] else "")] + [f"  not registered: {u}" for u in result["unresolved"]]
     if params.get("quality") or params.get("dbt_tests"):
         return [f"{result['added']} results added, {result['unchanged']} already kept"] + [f"  not registered: {u}" for u in result["unresolved"]]
     if params.get("install_hook"):
@@ -689,7 +709,9 @@ def _ops() -> list[Operation]:
                            "Use tenants_for or get_entry with `tenant` for one tenant. Start here to find the right data."),
         Operation("show", "one entry in full", lambda c, key, tenant=None: c.get(key, tenant), (KEY, TENANT), cli="show", http="GET /v1/entries/{key}", mcp="get_entry",
                   mcp_help="One table, column or project in full: its description and definition, what it is built from, what is built from "
-                           "it, which projects use it, the code that defines it, and its history. For a table or column, `traps` comes first: "
+                           "it, which projects use it, the code that defines it, and its history. A table says what was last measured of it in "
+                           "`measured`: its rows, bytes and when its data was last modified (null when nothing was measured). "
+                           "For a table or column, `traps` comes first: "
                            "what documents say looks right about it and is not (a table's includes its columns'). `joins` are the joins "
                            "someone measured on it, those that do not work first. Read both before writing a query. A copy of a definition also "
                            "has what its definition says, marked `from_definition`. A definition has `tenants`: how many tenants have it, the facts "
@@ -753,6 +775,9 @@ def _ops() -> list[Operation]:
                   lambda c, key, at=None: _module("quality").for_entry(c, key, at),
                   (KEY, Param("at", "as of a time, or a span back from now such as 7d (default: now)")),
                   cli="quality", http="GET /v1/entries/{key}/quality", text=_quality_text),
+        Operation("measurements", "what was measured of a table: its rows, size and when its data last changed, newest first",
+                  lambda c, key, limit=30: _module("measurements").for_entry(c, key, limit), (KEY, Param("limit", "how many readings to list (default 30)", kind="int")),
+                  cli="measurements", http="GET /v1/entries/{key}/measurements", text=_measurements_text),
         Operation("overview", "how much is registered, and what changed after a project used it", lambda c: c.overview(), cli="overview", http="GET /v1/overview"),
         Operation("impact", "what each project is exposed to through the data it uses: changed, gone or failing a test",
                   lambda c, project=None: _module("impact").impact(c, project), (Param("project", "only this project"),),
@@ -977,7 +1002,10 @@ def _ops() -> list[Operation]:
                    Param("system", "with --sql-definitions: the system the tables live in (default: the dialect)"),
                    Param("quality", "data-quality results as JSON Lines: entry, test, status, failures, observed_at, run, kind, message", metavar="FILE"),
                    Param("dbt_tests", "dbt test results: a target folder with run_results.json and manifest.json", metavar="PATH"),
-                   Param("source", "with --quality: where the results come from, such as great_expectations (default: quality)"),
+                   Param("measurements", "readings of tables as JSON: table, rows, bytes, modified, partitions, expires, observed_at; or tables as "
+                                         "`sounding export` prints them", metavar="FILE"),
+                   Param("source", "with --quality or --measurements: where they come from, such as great_expectations or sounding "
+                                   "(default: quality, measurements)"),
                    Param("coverage", "which tenants have a definition's table, as a JSON list or JSON Lines, one copy each: table, rows, first, last, "
                                      "columns (and tenant or definition, when the definition's pattern does not say)", metavar="FILE"),
                    Param("definition", "with --coverage: the definition table every row is a copy of", metavar="TABLE"),
@@ -986,6 +1014,9 @@ def _ops() -> list[Operation]:
                    Param("project", "with --bigquery: the project the API calls are made from (default: your credentials' project)")),
                   role="importer", cli="import", text=_import_text, here=_import_here,
                   failed=lambda r, p: bool(p.get("dry_run") and r["unresolved"])),
+        Operation("record_measurements", "keep readings of tables: rows, bytes and when each was last modified (importer)",
+                  lambda c, source, rows: _module("measurements").record(c, rows, source),
+                  (Param("source", required=True), Param("rows", kind="any", required=True)), role="importer", http="POST /v1/measurements"),
         Operation("record_quality", "keep data-quality results (importer)", lambda c, source, results: _module("quality").record(c, results, source),
                   (Param("source", required=True), Param("results", kind="any", required=True)), role="importer", http="POST /v1/quality"),
         Operation("record_coverage", "keep which tenants have a definition's table, from a listing (importer)",
