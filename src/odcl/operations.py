@@ -649,6 +649,12 @@ def _record_text(result, params):
         [f"exported by {', '.join(result['exported_by'])}"] if result.get("exported_by") else [])
 
 
+def _export_text(result, params):
+    kinds = ", ".join(_count(result[k], k[:-1] if k != "glossary" else "term") for k in ("tables", "projects", "glossary", "domains", "documents") if result[k])
+    return [f"{_count(result['files'], 'file')} in {result['directory']} (OKF {result['okf_version']}): {result['written']} written, {result['unchanged']} unchanged, "
+            f"{len(result['removed'])} removed" + (f"; {kinds}" if kinds else "")] + [f"  removed {name}" for name in result["removed"]]
+
+
 def _privacy_export_text(result, params):
     import csv
     import io
@@ -1085,6 +1091,12 @@ def _ops() -> list[Operation]:
                    Param("project", "with --bigquery: the project the API calls are made from (default: your credentials' project)")),
                   role="importer", cli="import", text=_import_text, here=_import_here,
                   failed=lambda r, p: bool(p.get("dry_run") and r["unresolved"])),
+        Operation("export_okf", "write the catalog as an Open Knowledge Format bundle: a folder of Markdown files that diffs in git",
+                  lambda c, directory, copies=False: _module("okf").export(c, directory, bool(copies)),
+                  (Param("directory", "the folder to write; files an earlier export wrote for entries now gone are removed", cli="positional", metavar="DIR",
+                         required=True),
+                   Param("copies", "also a file for every registered copy of a definition", kind="bool")),
+                  cli="export okf", text=_export_text),
         Operation("record_measurements", "keep readings of tables: rows, bytes and when each was last modified (importer)",
                   lambda c, source, rows: _module("measurements").record(c, rows, source),
                   (Param("source", required=True), Param("rows", kind="any", required=True)), role="importer", http="POST /v1/measurements"),
@@ -1151,6 +1163,7 @@ GROUPS = {  # the command line's groups of commands, and what each is for
     "discover": "find runs whose model versions the catalog has not recorded",
     "domain": "add or change a domain: a part of the business that owns data, projects and terms",
     "explain": "where something came from, as recorded",
+    "export": "write the catalog out in a format other tools read",
     "history": "the query jobs that read or wrote something",
     "joins": "the joins someone measured between tables, and the ones that do not work",
     "privacy": "which tables and columns hold personal data, their data category and retention",
