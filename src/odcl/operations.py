@@ -226,7 +226,8 @@ def _history(catalog, table, since="7d", patterns=False, limit=100):
     return catalog.table_history(table, span(since), bool(patterns), limit)
 
 
-IMPORT_FROM = ("dbt", "bigquery", "postgres", "dataform", "vertex_manifest", "openlineage", "docs", "sql_definitions", "quality", "dbt_tests", "coverage", "measurements")
+IMPORT_FROM = ("dbt", "bigquery", "postgres", "dataform", "vertex_manifest", "openlineage", "docs", "sql_definitions", "quality", "dbt_tests", "coverage", "measurements",
+               "tenant_aliases")
 
 
 def _import_here(a: dict):
@@ -244,8 +245,17 @@ def _import(catalog, **a):
     _import_here(a)  # the same checks of what goes with what
     require(sum(map(bool, (a[k] for k in IMPORT_FROM))) == 1,
             "import", "Import from one place: --dbt PATH, --bigquery TABLE..., --postgres URL, --dataform INVOCATION, --vertex-manifest PATH, "
-                      "--openlineage FILE, --docs PATH..., --sql-definitions FILE, --quality FILE, --dbt-tests PATH, --coverage FILE or --measurements FILE")
-    require(a["coverage"] or not (a["definition"] or a["replace"]), "import", "--definition and --replace go with --coverage")
+                      "--openlineage FILE, --docs PATH..., --sql-definitions FILE, --quality FILE, --dbt-tests PATH, --coverage FILE, --measurements FILE "
+                      "or --tenant-aliases FILE")
+    require(a["coverage"] or not a["definition"], "import", "--definition goes with --coverage")
+    require(a["coverage"] or a["tenant_aliases"] or not a["replace"], "import", "--replace goes with --coverage or --tenant-aliases")
+    require(a["dbt"] or a["dataform"] or not a["templates"], "import", "--templates goes with --dbt or --dataform")
+    if a["templates"]:
+        require(_module("tenants").aliases(catalog), "templates", "--templates finds templates by the tenants the catalog knows by key, and it knows none: "
+                                                                  "say them first with `odcl tenants alias TENANT` or `odcl import --tenant-aliases FILE`")
+    if a["tenant_aliases"]:
+        tenants = _module("tenants")
+        return tenants.record_aliases(catalog, tenants.read_listing(a["tenant_aliases"], "tenant_aliases"), replace=bool(a["replace"]))
     if a["coverage"]:
         tenants = _module("tenants")
         return tenants.record_coverage(catalog, tenants.read_listing(a["coverage"]), definition=a["definition"], replace=bool(a["replace"]))
@@ -266,7 +276,7 @@ def _import(catalog, **a):
         return {"events": [openlineage.ingest(catalog, e) for e in openlineage.read_events(a["openlineage"])]}
     if a["dataform"]:
         dataform = _module("dataform")
-        return dataform.import_invocation(catalog, a["dataform"], client=dataform.client())
+        return dataform.import_invocation(catalog, a["dataform"], client=dataform.client(), templates=bool(a["templates"]))
     if a["vertex_manifest"]:
         vertex = _module("vertex")
         manifest = vertex.read_manifest(a["vertex_manifest"], vertex.client("us-central1") if a["vertex_manifest"].startswith("gs://") else None)
@@ -280,7 +290,7 @@ def _import(catalog, **a):
             return bigquery.import_tables(catalog, a["bigquery"], client=client)
         finally:
             client.close()
-    return _module("dbt").import_project(catalog, a["dbt"], a["select"])
+    return _module("dbt").import_project(catalog, a["dbt"], a["select"], templates=bool(a["templates"]))
 
 
 def _sync(catalog, project, backfill="7d", since=None, until=None, pipeline_run=None, task=None, sql="templates"):
@@ -412,17 +422,43 @@ def _joins_text(result, params):
     return [_join_line(j) for j in result] or ["No join has been measured here."]
 
 
+def _define_text(result, params):
+    copies = [link for link in result["links"] if link["relation"] == "instance_of"]
+    tenants = {link.get("tenant") for link in copies} - {None}
+    return _revision(result) + [
+        f"  template of {_count(len(copies), 'table')} in {_count(len(tenants), 'tenant')}" if copies else "  no table matches yet",
+        *(f"  copy: {link['to']}" + (f"  (tenant {link['tenant']})" if link.get("tenant") else "") for link in copies[:50]),
+        *([f"  … and {len(copies) - 50} more"] if len(copies) > 50 else []),
+        f"  columns every copy has ({len(result['columns'])}): {', '.join(result['columns']) or 'none known'}",
+        *([f"  built from: {', '.join(short(k) for k in result['derived_from'])}"] if result["derived_from"] else [])]
+
+
+def _aliases_text(result, params):
+    if not result["tenants"]:
+        return ["No tenant is known by key. Say one with `odcl tenants alias TENANT [NAME...]`."]
+    known = [t["tenant"] + (f"  also {', '.join(t['aliases'])}" if t["aliases"] else "") for t in result["tenants"]]
+    unresolved = [f"unresolved: {u['tenant']}  in {_count(u['definitions'], 'definition')}" + (f", e.g. {u['example']}" if u["example"] else "")
+                  for u in result["unresolved"]]
+    return known + unresolved
+
+
 def _tenants_text(result, params):
     """A definition's tenants: the roll-ups first, then a line per tenant."""
     covered = result["coverage"]
-    out = [f"{result['key']}  in {_count(result['tenants'], 'tenant')}, {result['registered']} registered"
+    out = [f"{result['key']}{'  (template)' if result.get('template') else ''}  in {_count(result['tenants'], 'tenant')}, {result['registered']} registered"
            + (f"; {covered['rows']:,} rows" if covered and covered["rows"] is not None else "")]
     out += [f"  {r['claim']:<9} {r['says']}" + (f"  (about {short(r['on'])})" if r["claim"] not in ("join", "coverage") and r["on"] != result["key"] else "")
             + ("  " + " and ".join(f"{short(p['left'])} = {short(p['right'])}" for p in r["join"]) if r["claim"] == "join" else "") for r in result["rollups"]]
     out += [f"  schema    {d['says']} ({', '.join(d['tenants'])}{', …' if d['count'] > len(d['tenants']) else ''})" for d in result["schema"]["differences"]]
+    if result.get("unresolved"):
+        out.append(f"  unresolved  {_count(len(result['unresolved']), 'name')} of no known tenant: {', '.join(result['unresolved'][:20])}"
+                   f"{', …' if len(result['unresolved']) > 20 else ''}. Give each to its tenant with `odcl tenants alias TENANT NAME`, or keep its table out with "
+                   f"`--exclude`")
+    out += [f"  across tenants  {short(k)}" for k in result.get("across_tenants") or []]
     for r in result.get("rows") or []:
         spans = " to ".join(x for x in (r["first"], r["last"]) if x)
-        out.append(f"{r['tenant'] or '(no tenant named)'}  {r['path'] or '(path not listed)'}" + ("  registered" if r["copy"] else "")
+        out.append(f"{r['tenant'] or '(no tenant named)'}{' (unresolved)' if r.get('unresolved') else ''}  {r['path'] or '(path not listed)'}"
+                   + ("  registered" if r["copy"] else "")
                    + (f"  {r['rows']:,} rows" if r["rows"] is not None else "") + (f"  {spans}" if spans else "")
                    + (f"  lacks {', '.join(r['missing_columns'])}" if r["missing_columns"] else "") + (f"  adds {', '.join(r['extra_columns'])}" if r["extra_columns"] else ""))
         out += [f"    {c['claim']}" + (f" ({c['severity']})" if c["severity"] else "") + f": {c['says']}  [{short(c['document'])}]" for c in r["claims"]]
@@ -529,6 +565,9 @@ def _import_text(result, params):
         return [f"{_count(result['added'] + result['changed'] + result['unchanged'], 'tenant')}: {result['added']} added, {result['changed']} changed, "
                 f"{result['unchanged']} unchanged" + (f", {result['removed']} removed" if params.get("replace") else "")] + [
             f"  not kept: {u}" for u in result["unresolved"]]
+    if params.get("tenant_aliases"):
+        return [f"{_count(result['tenants'], 'tenant')}, {_count(result['names'], 'name')}: {result['added']} added, {result['changed']} changed"
+                + (f", {result['removed']} removed" if params.get("replace") else "")]
     if params.get("measurements"):
         return [f"{_count(result['added'] + result['unchanged'], 'table')} measured: {result['added']} changed, {result['unchanged']} as before"
                 + (f", {result['empty']} with nothing known" if result["empty"] else "")] + [f"  not registered: {u}" for u in result["unresolved"]]
@@ -590,6 +629,8 @@ def _import_rest(result: dict) -> list[str]:
     return ([f"  not linked, its target is not registered: {u}" if " -> " in u else f"  not defined or registered, so registered by name only: {u}"
              for u in result.get("unresolved") or []]
             + [f"  SQL not traced (sqlglot could not read its columns): {t}" for t in result.get("untraced") or []]
+            + [f"  template {short(t['definition'])}  {t['change']}  {t['pattern']}  in {_count(t['tenants'], 'tenant')}"
+               + (f", without {', '.join(t['exclude'])}" if t["exclude"] else "") for t in result.get("templates") or []]
             + [f"  skipped: {x}" for x in result.get("skipped") or []]
             + [f"  retired (no longer there): {k}" for k in result.get("retired") or []]
             + [f"  withdrawn (another source still says it): {k}" for k in result.get("withdrawn") or []])
@@ -672,6 +713,8 @@ def _propose_manifest_text(result, params):
 # ---- params several operations share ----------------------------------------------------------------------------
 KEY_HELP = "A table or column, e.g. table:analytics.gold.accounts or column:analytics.gold.accounts.plan. A bare path works when only one entry has it."
 KEY = Param("key", cli="positional", mcp="key", required=True, mcp_help=KEY_HELP)
+EXCLUDE = Param("exclude", "tables the patterns match that are no tenant's copy, such as one pooled across tenants: 'features.bronze_pooled_*'",
+                kind="list", nargs="+", metavar="PATTERN")
 PRIVACY = (Param("pii", "whether it holds personal data", choices=("yes", "no", True, False)),
            Param("data_category", "e.g. contact, financial, health; a column without one takes its table's", metavar="CATEGORY"),
            Param("retention", "how long it is kept, e.g. 400d or 7 years; a column without one takes its table's", metavar="PERIOD"),
@@ -899,13 +942,37 @@ def _ops() -> list[Operation]:
                   (Param("join", "its number, as `odcl joins list` shows it", kind="int", cli="positional", metavar="JOIN", required=True),),
                   role="editor", cli="joins retract", http="POST /v1/joins/{join}/retract", text=lambda r, p: [f"join {r['join']} retracted"]),
         Operation("instances", "say which tables are copies of a definition table, by patterns over their paths",
-                  lambda c, key, patterns=None: c.set_instances(key, patterns or []),
+                  lambda c, key, patterns=None, exclude=None: c.set_instances(key, patterns or [], exclude),
                   (Param("key", "the definition table, e.g. core.sales.daily_totals", cli="positional", metavar="DEFINITION", required=True),
                    Param("patterns", "globs over table paths, e.g. 't-*.sales.daily_totals', or with the tenant's part named, 't-{tenant}.sales.daily_totals', "
-                                     "so each copy knows its tenant; none clears them", kind="list", cli="positional", nargs="*", metavar="PATTERN")),
+                                     "so each copy knows its tenant; none clears them", kind="list", cli="positional", nargs="*", metavar="PATTERN"),
+                   EXCLUDE),
                   role="editor", cli="instances", http="POST /v1/entries/{key}/instances",
                   text=lambda r, p: _revision(r) + ([f"  copy: {link['to']}" + (f"  (tenant {link['tenant']})" if link.get("tenant") else "")
                                                      for link in r["links"] if link["relation"] == "instance_of"] or ["  no table matches yet"])),
+        Operation("define", "register a template definition: tables a pipeline builds once per tenant, with no table that is the definition",
+                  lambda c, name, patterns=None, exclude=None: _module("templates").define(c, name, patterns, exclude),
+                  (Param("name", "the definition's path, e.g. features.bronze_pay_lines; no table of this name needs to exist", cli="positional", metavar="DEFINITION",
+                         required=True),
+                   Param("patterns", "where its copies are, with the tenant's part named: 'features.bronze_{tenant}_pay_lines'; none keeps the template's "
+                                     "patterns and reads its columns and lineage from its copies again", kind="list", cli="positional", nargs="*", metavar="PATTERN"),
+                   EXCLUDE),
+                  role="editor", cli="define", http="POST /v1/templates/{name}", text=_define_text),
+        Operation("tenant_alias", "say a tenant's key, and the other names it goes by in table paths and pages",
+                  lambda c, tenant, aliases=None: _module("tenants").alias(c, tenant, aliases or []),
+                  (Param("tenant", "the tenant's key, e.g. acme", cli="positional", metavar="TENANT", required=True),
+                   Param("aliases", "its other names, e.g. acme-prod-4821; none makes the key known", kind="list", cli="positional", nargs="*", metavar="NAME")),
+                  role="editor", cli="tenants alias", http="POST /v1/tenants/{tenant}/aliases",
+                  text=lambda r, p: [r["tenant"] + (f"  also {', '.join(r['aliases'])}" if r["aliases"] else "  (no other names)")]),
+        Operation("tenant_unalias", "take back names of tenants; a tenant's key takes all its names with it",
+                  lambda c, aliases: _module("tenants").unalias(c, aliases),
+                  (Param("aliases", kind="list", cli="positional", nargs="+", metavar="NAME", required=True),),
+                  role="editor", cli="tenants unalias", http="POST /v1/tenants/unalias", text=lambda r, p: [f"removed {', '.join(r['removed'])}"]),
+        Operation("tenant_aliases", "the tenants known by key, their other names, and the names in table paths that are no known tenant",
+                  lambda c: _module("tenants").listed(c), (), cli="tenants aliases", http="GET /v1/tenants", text=_aliases_text),
+        Operation("record_tenant_aliases", "keep tenants' keys and other names from a listing (importer)",
+                  lambda c, rows, replace=False: _module("tenants").record_aliases(c, rows, bool(replace)),
+                  (Param("rows", kind="any", required=True), Param("replace", kind="bool")), role="importer", http="POST /v1/tenant-aliases"),
         Operation("rely", "record that a model version relied on documents, such as a finding, at the revision it was trained on",
                   lambda c, name, version, documents, why=None: c.rely(name, version, documents, why),
                   (Param("name", cli="positional", metavar="MODEL", required=True), Param("version", required=True),
@@ -1009,7 +1076,11 @@ def _ops() -> list[Operation]:
                    Param("coverage", "which tenants have a definition's table, as a JSON list or JSON Lines, one copy each: table, rows, first, last, "
                                      "columns (and tenant or definition, when the definition's pattern does not say)", metavar="FILE"),
                    Param("definition", "with --coverage: the definition table every row is a copy of", metavar="TABLE"),
-                   Param("replace", "with --coverage: the listing is complete, so remove the tenants it leaves out of the definitions it names", kind="bool"),
+                   Param("replace", "with --coverage: the listing is complete, so remove the tenants it leaves out of the definitions it names; "
+                                    "with --tenant-aliases: remove the tenants and names it leaves out", kind="bool"),
+                   Param("tenant_aliases", "tenants' keys and other names, as a JSON list or JSON Lines: tenant, aliases", metavar="FILE"),
+                   Param("templates", "with --dbt or --dataform: register a template definition for tables built once per known tenant from one file or query",
+                         kind="bool"),
                    Param("dialect", "with --sql-definitions: the SQL dialect, as sqlglot names it (default: bigquery)", default="bigquery"),
                    Param("project", "with --bigquery: the project the API calls are made from (default: your credentials' project)")),
                   role="importer", cli="import", text=_import_text, here=_import_here,

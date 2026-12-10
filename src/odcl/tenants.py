@@ -20,7 +20,14 @@ module is the one place that knows what follows from that:
 - **Schema differences.** Where a copy's columns are known (from the listing, or because it is registered), the
   definition says which tenants lack one of its columns and which have others.
 
-The catalog keeps only the tenant's key, lower case. Who a tenant is belongs in a team's own registry.
+- **Other names.** A tenant often goes by a different name in each layer. `alias` gives a tenant's key its other
+  names, and everything that names a tenant goes through them: a pattern's match, `tenant=` on a read, a claim, a
+  join, a coverage listing. Once any key is known, a match that is no known name is `unresolved`, not a new tenant.
+- **Exclusions.** A pattern that starts with `!` keeps out what the others match and is no tenant's copy, such as
+  a table pooled across tenants. `for_definition` lists those as `across_tenants`.
+
+The catalog keeps only a tenant's key and its other names, lower case. Who a tenant is belongs in the system that
+owns tenants.
 """
 from __future__ import annotations
 
@@ -74,18 +81,200 @@ def _compiled(pattern: str) -> re.Pattern:
     return re.compile(out + r"\Z", re.S)
 
 
+class Patterns:
+    """A definition's patterns over table paths, as it keeps them: globs, one of which may name the tenant's part
+    (`t-{tenant}.hr.pay_lines`), and exclusions, written with a leading `!`, that keep out what the globs match and
+    is no tenant's copy. This is the one place that knows that spelling.
+
+    `names` is every name of a tenant and its key (`aliases`): given it, `match` answers the tenant's key, whichever
+    of its names the path says. Without it, the name as the path says it."""
+
+    def __init__(self, said=(), names: dict[str, str] | None = None):
+        self.said = list(said or ())
+        self.globs = [p for p in self.said if not p.startswith("!")]
+        self.exclusions = [p[1:] for p in self.said if p.startswith("!")]
+        self.names = names or {}
+
+    @staticmethod
+    def spell(globs=(), exclude=()) -> list[str]:
+        """Patterns as a definition keeps them, from globs and what to exclude from them."""
+        return sorted({str(g).strip().lower() for g in globs or ()} | {"!" + str(e).strip().lower().removeprefix("!") for e in exclude or ()})
+
+    def excluded(self, path: str) -> bool:
+        return any(fnmatchcase(path, e) for e in self.exclusions)
+
+    def _fits(self, path: str) -> tuple[bool, str | None]:
+        matched = False
+        for glob in self.globs:
+            if TENANT in glob:
+                found = _compiled(glob).match(path)
+                if found:
+                    return True, self.names.get(found["tenant"], found["tenant"])
+            elif fnmatchcase(path, glob):
+                matched = True
+        return matched, None
+
+    def match(self, path: str) -> tuple[bool, str | None]:
+        """Whether a table path is a copy, and its tenant: what the first glob that names one gives it."""
+        return (False, None) if self.excluded(path) else self._fits(path)
+
+    def across(self, paths) -> list[str]:
+        """The paths that fit a glob and are excluded: tables across tenants, such as a pooled one."""
+        return sorted(p for p in paths if self.exclusions and self.excluded(p) and self._fits(p)[0])
+
+
 def match(path: str, patterns) -> tuple[bool, str | None]:
-    """Whether a table path is a copy by any of a definition's patterns, and the tenant the first pattern that names
-    one gives it."""
-    matched = False
-    for pattern in patterns:
-        if TENANT in pattern:
-            found = _compiled(pattern).match(path)
-            if found:
-                return True, found["tenant"]
-        elif fnmatchcase(path, pattern):
-            matched = True
-    return matched, None
+    """Whether a table path is a copy by a definition's patterns, and the tenant's name as the path says it."""
+    return Patterns(patterns).match(path)
+
+
+def claims(catalog: Catalog):
+    """A reader of the claims a `describes` link keeps. A page keeps the name it wrote for a tenant, so every read of
+    claims goes through this: each claim comes back with its `tenant` as the tenant's key (None when it names none)."""
+    names = aliases(catalog)
+
+    def read(kept) -> list[dict]:
+        return [{**c, "tenant": names.get(c.get("tenant"), c.get("tenant"))} for c in kept or ()]
+    return read
+
+
+# ---- a tenant's other names ---------------------------------------------------------------------------------------
+def aliases(catalog: Catalog) -> dict[str, str]:
+    """Every name the catalog knows a tenant by, and the tenant's key: its other names, and the key itself."""
+    return {r["alias"]: r["tenant"] for r in catalog.db.execute("SELECT alias, tenant FROM tenant_aliases")}
+
+
+def named(catalog: Catalog, tenant) -> str | None:
+    """The key of the tenant someone named, by its key or any other name. A name the catalog does not know is its
+    own key."""
+    said = clean(tenant)
+    if said is None:
+        return None
+    row = catalog.db.execute("SELECT tenant FROM tenant_aliases WHERE alias = %s", (said,)).fetchone()
+    return row["tenant"] if row else said
+
+
+def _settle(catalog: Catalog) -> None:
+    """After a tenant's names changed, make what is stored by tenant say its key: each definition's links to its
+    copies (one new revision of a definition whose copies' tenants changed), the coverage listing, and the joins
+    measured in one tenant. A claim in a page keeps the name the page wrote, and is read through the names."""
+    canon = aliases(catalog)
+    for r in catalog.db.execute("SELECT * FROM tenant_coverage WHERE tenant = ANY(%s) ORDER BY definition_key, observed_at",
+                                ([a for a, t in canon.items() if a != t],)).fetchall():
+        key = canon[r["tenant"]]
+        other = catalog.db.execute("SELECT observed_at FROM tenant_coverage WHERE definition_key = %s AND tenant = %s", (r["definition_key"], key)).fetchone()
+        if other and other["observed_at"] >= r["observed_at"]:  # the key's own row is as new: it stands
+            catalog.db.execute("DELETE FROM tenant_coverage WHERE definition_key = %s AND tenant = %s", (r["definition_key"], r["tenant"]))
+            continue
+        catalog.db.execute("DELETE FROM tenant_coverage WHERE definition_key = %s AND tenant = %s", (r["definition_key"], key))
+        catalog.db.execute("UPDATE tenant_coverage SET tenant = %s WHERE definition_key = %s AND tenant = %s", (key, r["definition_key"], r["tenant"]))
+    for alias, key in canon.items():
+        if alias != key:
+            catalog.db.execute("UPDATE joins SET tenant = %s WHERE lower(btrim(tenant)) = %s", (key, alias))
+    for r in catalog.db.execute("""SELECT r.body FROM revisions r JOIN entries e ON e.key = r.entry_key AND e.head_revision = r.id
+                                   WHERE r.body ? 'instances' ORDER BY r.entry_key""").fetchall():
+        if any(TENANT in p for p in r["body"]["instances"]):
+            catalog.put("table", {"path": r["body"]["path"]}, merge=True)
+
+
+def _unchained(catalog: Catalog) -> None:
+    """Refuse names that lead to a name: every name is of a tenant's key."""
+    chained = catalog.db.execute("""SELECT a.alias, a.tenant, t.tenant AS of FROM tenant_aliases a JOIN tenant_aliases t ON t.alias = a.tenant
+                                    WHERE t.tenant <> a.tenant ORDER BY a.alias LIMIT 1""").fetchone()
+    if chained:
+        raise CatalogError("tenant", f"{chained['tenant']} is another name of {chained['of']}, so {chained['alias']} cannot be a name of it: name {chained['of']}")
+
+
+def alias(catalog: Catalog, tenant: str, names=()) -> dict:
+    """Say a tenant's key, and the other names it goes by. Naming a key alone makes it known. A name that was a
+    tenant of its own, with no other names, becomes this tenant's: its copies, coverage and joins move to the key."""
+    catalog.allow("editor")
+    key = clean(tenant)
+    require(key, "tenant", "Name the tenant's key")
+    assert key is not None
+    require(isinstance(names, (list, tuple)) and len(names) <= 500, "aliases", "Other names are a list of at most 500")
+    others = sorted({a for a in (clean(n) for n in names) if a and a != key})
+    with catalog.db.transaction():
+        catalog._lock("tenant_aliases")
+        known = aliases(catalog)
+        owner = known.get(key, key)
+        require(owner == key, "tenant", f"{key} is another name of {owner}: name {owner}")
+        # a name that is its own key may still become this tenant's; one that is another tenant's may not
+        taken = [f"{a} (of {known[a]})" for a in others if a in known and known[a] not in (key, a)]
+        require(not taken, "aliases", f"Already another tenant's name: {', '.join(taken)}. Take it back first with `odcl tenants unalias`")
+        for a in (key, *others):
+            catalog.db.execute("""INSERT INTO tenant_aliases (alias, tenant, recorded_by) VALUES (%s, %s, %s)
+                                  ON CONFLICT (alias) DO UPDATE SET tenant = excluded.tenant, recorded_by = excluded.recorded_by, recorded_at = now()
+                                  WHERE tenant_aliases.tenant <> excluded.tenant""", (a, key, catalog.actor))
+        _unchained(catalog)
+        _settle(catalog)
+        return {"tenant": key, "aliases": sorted(a for a, t in aliases(catalog).items() if t == key and a != key),
+                "added": sorted(a for a in (key, *others) if known.get(a) != key)}
+
+
+def unalias(catalog: Catalog, names) -> dict:
+    """Take names back. A name that is a tenant's key takes the key and all its names. What was stored under the key
+    stays under it; a copy whose path says the name is of that name again."""
+    catalog.allow("editor")
+    said = sorted({a for a in (clean(n) for n in names or ()) if a})
+    require(said, "aliases", "Name at least one")
+    with catalog.db.transaction():
+        catalog._lock("tenant_aliases")
+        known = aliases(catalog)
+        missing = [a for a in said if a not in known]
+        require(not missing, "not_found", f"Not a tenant's name: {', '.join(missing)}")
+        gone = [r["alias"] for r in catalog.db.execute("DELETE FROM tenant_aliases WHERE alias = ANY(%s) OR tenant = ANY(%s) RETURNING alias", (said, said))]
+        _settle(catalog)
+    return {"removed": sorted(gone)}
+
+
+def record_aliases(catalog: Catalog, rows: list[dict], replace: bool = False) -> dict:
+    """Keep tenants' keys and other names from a listing, as the system that owns tenants prints it:
+
+        {"tenant": "acme", "aliases": ["acme-prod-4821", "ACME"]}
+
+    The listing wins: a name it gives a tenant is that tenant's, whoever had it. With `replace`, the listing is every
+    tenant there is, and the keys and names it leaves out are removed. All of it, or none."""
+    catalog.allow("importer")
+    require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows), "tenant_aliases", "A listing of tenants is a list of objects, one per tenant")
+    wanted: dict[str, str] = {}
+    for n, r in enumerate(rows, 1):
+        key, others = clean(r.get("tenant") or r.get("key")), r.get("aliases") or []
+        require(key, "tenant_aliases", f"row {n}: name the tenant's key as `tenant`")
+        assert key is not None
+        require(isinstance(others, list) and len(others) <= 500, "tenant_aliases", f"row {n}: aliases is a list of names")
+        for a in (key, *(clean(x) for x in others)):
+            if a:
+                require(wanted.setdefault(a, key) == key, "tenant_aliases", f"row {n}: {a} is a name of {wanted[a]} and of {key}")
+    with catalog.db.transaction():
+        catalog._lock("tenant_aliases")
+        before = aliases(catalog)
+        for a, key in wanted.items():
+            if before.get(a) != key:
+                catalog.db.execute("""INSERT INTO tenant_aliases (alias, tenant, recorded_by) VALUES (%s, %s, %s)
+                                      ON CONFLICT (alias) DO UPDATE SET tenant = excluded.tenant, recorded_by = excluded.recorded_by, recorded_at = now()""",
+                                   (a, key, catalog.actor))
+        removed = sorted(a for a in before if a not in wanted) if replace else []
+        catalog.db.execute("DELETE FROM tenant_aliases WHERE alias = ANY(%s)", (removed,))
+        _unchained(catalog)
+        _settle(catalog)
+    return {"tenants": len(set(wanted.values())), "names": len(wanted), "added": sum(a not in before for a in wanted),
+            "changed": sum(a in before and before[a] != key for a, key in wanted.items()), "removed": len(removed)}
+
+
+def listed(catalog: Catalog) -> dict:
+    """The tenants the catalog knows by key, each with its other names, and the names that definitions' patterns and
+    coverage listings give that are no known tenant (`unresolved`), with how many definitions say each."""
+    known: dict[str, list[str]] = {}
+    for a, key in sorted(aliases(catalog).items()):
+        known.setdefault(key, [])
+        if a != key:
+            known[key].append(a)
+    found = catalog.db.execute("""SELECT tenant, count(DISTINCT definition) AS definitions, min(path) AS path FROM (
+          SELECT tenant, source_key AS definition, substr(target_key, 7) AS path FROM current_links WHERE relation = 'instance_of' AND tenant IS NOT NULL
+          UNION ALL SELECT tenant, definition_key, path FROM tenant_coverage) t GROUP BY tenant ORDER BY tenant""").fetchall()
+    return {"tenants": [{"tenant": key, "aliases": others} for key, others in sorted(known.items())],
+            "unresolved": [{"tenant": r["tenant"], "definitions": r["definitions"], "example": r["path"]} for r in found if r["tenant"] not in known] if known else []}
 
 
 def measured(value) -> tuple[float | None, str | None]:
@@ -181,11 +370,13 @@ used AS MATERIALIZED (
 
 def counts(catalog: Catalog, definitions) -> dict[str, dict]:
     """For each definition table, how many tenants have it (`tenants`: by a registered copy or the coverage listing;
-    a copy whose pattern names no tenant counts as one) and how many copies are `registered`."""
+    a copy whose pattern names no tenant counts as one; once tenants are known by key, only those) and how many copies
+    are `registered`."""
     return {r["definition"]: {"tenants": r["tenants"] + r["unnamed"], "registered": r["registered"]} for r in catalog.db.execute("""
         SELECT d AS definition,
                (SELECT count(*) FROM (SELECT tenant FROM current_links WHERE relation = 'instance_of' AND source_key = d AND tenant IS NOT NULL
-                                      UNION SELECT tenant FROM tenant_coverage WHERE definition_key = d) t) AS tenants,
+                                      UNION SELECT tenant FROM tenant_coverage WHERE definition_key = d) t
+                WHERE NOT EXISTS (SELECT 1 FROM tenant_aliases) OR t.tenant IN (SELECT tenant FROM tenant_aliases)) AS tenants,
                (SELECT count(*) FROM current_links WHERE relation = 'instance_of' AND source_key = d AND tenant IS NULL) AS unnamed,
                (SELECT count(*) FROM current_links WHERE relation = 'instance_of' AND source_key = d) AS registered
         FROM unnest(%s::text[]) AS d""", (sorted(set(definitions)),))}
@@ -234,7 +425,7 @@ def tenant_claims(catalog: Catalog, definitions: list[str]) -> dict[str, list[di
     copies = {r["target_key"]: (r["source_key"], r["tenant"]) for r in catalog.db.execute(
         "SELECT source_key, target_key, tenant FROM current_links WHERE relation = 'instance_of' AND source_key = ANY(%s) AND tenant IS NOT NULL "
         "ORDER BY source_key DESC", (definitions,))}
-    tables = [*definitions, *copies]
+    tables, read = [*definitions, *copies], claims(catalog)
     for r in catalog.db.execute("""
             SELECT l.source_key, l.target_key, l.claims, l.target_revision <> l.target_head AS changed, d.body ->> 'title' AS title,
                    t.kind, tr.body ->> 'table' AS tbl, tr.body ->> 'name' AS name
@@ -248,10 +439,10 @@ def tenant_claims(catalog: Catalog, definitions: list[str]) -> dict[str, list[di
         if definition not in out:
             continue
         on = f"column:{definition[6:]}.{r['name']}" if r["kind"] == "column" else definition
-        out[definition] += [{"on": on, "said_of": r["target_key"], "tenant": c.get("tenant") or implied, "claim": c["kind"], "severity": c["severity"],
+        out[definition] += [{"on": on, "said_of": r["target_key"], "tenant": c["tenant"] or implied, "claim": c["kind"], "severity": c["severity"],
                              "says": c["says"], "section": c["section"], "document": r["source_key"], "title": r["title"], "changed_since": r["changed"],
                              **{f: c[f] for f in ("value", "unit", "measure") if c.get(f) is not None}}
-                            for c in r["claims"] if c["kind"] and (c.get("tenant") or implied)]
+                            for c in read(r["claims"]) if c["kind"] and (c["tenant"] or implied)]
     return out
 
 
@@ -360,7 +551,7 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
     of it. With `tenant`, only that tenant's row. A column answers with its table's tenants and its own roll-ups."""
     key = catalog.resolve(name, ("table", "column"))
     place = places(catalog, [key])[key]
-    table, tenant = place["table"], clean(tenant)
+    table, tenant = place["table"], named(catalog, tenant)
     require(isinstance(limit, int) and 1 <= limit <= 5000, "limit", "limit is between 1 and 5000")
     if not place["is_definition"]:
         raise CatalogError("tenant", f"{key} is a copy of {place['definition_table']}: ask about that" if place["definition_table"] else
@@ -408,21 +599,31 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
                        f"{len(where):,} tenant{'s have' if len(where) != 1 else ' has'} an extra column {column}"}
               for (difference, column), where in sorted(differences.items(), key=lambda d: (d[0][0] != "missing", -len(d[1]), d[0][1]))]
 
+    keys = set(aliases(catalog).values())  # once tenants are known by key, a name that is none of theirs is no tenant
+    for row in found.values():
+        row["unresolved"] = bool(keys and row["tenant"] and row["tenant"] not in keys)
+    unresolved = sorted(r["tenant"] for r in found.values() if r["unresolved"])
+    patterns = Patterns(body.get("instances"))
+    across = [f"table:{p}" for p in patterns.across(k[6:] for k in catalog.history.keys(("table",)) if k != table)] if patterns.exclusions else []
     rolled = rollups(claims) + join_rollups(joins)
     firsts, lasts = [r["first_date"] for r in listed.values() if r["first_date"]], [r["last_date"] for r in listed.values() if r["last_date"]]
     counted = [r["row_count"] for r in listed.values() if r["row_count"] is not None]
     coverage = {"tenants": len(listed), "rows": sum(counted) if counted else None, "first": min(firsts).isoformat() if firsts else None,
                 "last": max(lasts).isoformat() if lasts else None, "observed_at": stamp(max(r["observed_at"] for r in listed.values()))} if listed else None
-    having = sorted(r["tenant"] or r["path"] for r in found.values() if r["copy"] or r["tenant"] in listed)  # a fact alone can name a tenant without it
+    having = sorted(r["tenant"] or r["path"] for r in found.values()  # a fact alone can name a tenant without it
+                    if (r["copy"] or r["tenant"] in listed) and not r["unresolved"])
     if having:
         spans = (f"; data from {_month(min(firsts))}" + (f" to {_month(max(lasts))}" if lasts else "")) if coverage and coverage["first"] else ""
         rolled.append({"claim": "coverage", "on": table, "count": len(having), "tenants": having[:SHOWN],
                        "says": f"in {len(having):,} tenant{'' if len(having) == 1 else 's'}" + spans, "said": None})
-    out = {"key": key, "kind": "column" if key != table else "table", "title": key.split(":", 1)[1], "definition": table, "patterns": body.get("instances") or [],
-           "tenants": len(having), "registered": len(copies), "coverage": coverage, "rollups": rolled, "schema": {"compared": compared, "differences": schema}}
+    out = {"key": key, "kind": "column" if key != table else "table", "title": key.split(":", 1)[1], "definition": table, "patterns": patterns.said,
+           **({"template": True} if body.get("template") else {}),
+           "tenants": len(having), "registered": len(copies), "coverage": coverage, "rollups": rolled, "schema": {"compared": compared, "differences": schema},
+           "unresolved": unresolved, "across_tenants": across}
     if not rows:
         return out
-    ordered = sorted(found.values(), key=lambda r: (not (r["claims"] or r["joins"] or r["missing_columns"] or r["extra_columns"]), r["tenant"] or "~", r["path"] or ""))
+    ordered = sorted(found.values(), key=lambda r: (not (r["unresolved"] or r["claims"] or r["joins"] or r["missing_columns"] or r["extra_columns"]),
+                                                    r["tenant"] or "~", r["path"] or ""))
     if tenant:
         ordered = [r for r in ordered if r["tenant"] == tenant]
         if not ordered:
@@ -475,32 +676,34 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
     from .joins import _day
     catalog.allow("importer")
     require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows), "coverage", "A coverage listing is a list of objects, one per copy")
-    patterns = {r["body"]["key"]: r["body"]["instances"] for r in catalog.db.execute(
+    names = aliases(catalog)
+    patterns = {r["body"]["key"]: Patterns(r["body"]["instances"], names) for r in catalog.db.execute(
         "SELECT r.body FROM revisions r JOIN entries e ON e.key = r.entry_key AND e.head_revision = r.id WHERE r.body ? 'instances'")}
     wanted, unresolved = {}, []
     for n, r in enumerate(rows, 1):
         where = f"row {n}"
         path = str(r.get("table") or r.get("path") or r.get("fqn") or "").strip().lower().removeprefix("table:") or None
         require(path is None or PATH.match(path), "coverage", f"{where}: {path} is not a table path")
-        named, tenant = r.get("definition") or definition, clean(r.get("tenant"))
-        if named:
+        definition_named, tenant = r.get("definition") or definition, clean(r.get("tenant"))
+        if definition_named:
             try:
-                key = catalog.resolve(str(named), ("table",))
+                key = catalog.resolve(str(definition_named), ("table",))
             except CatalogError:
-                unresolved.append(f"{named} (not a registered table)")
+                unresolved.append(f"{definition_named} (not a registered table)")
                 continue
-            tenant = tenant or (match(path, patterns.get(key, ()))[1] if path else None)
+            tenant = tenant or (patterns[key].match(path)[1] if path and key in patterns else None)
         else:
             require(path, "coverage", f"{where}: name the copy's table, or its definition and tenant")
             assert path is not None
-            matching = [(k, match(path, p)[1]) for k, p in sorted(patterns.items()) if match(path, p)[0] and k != f"table:{path}"]
+            matching = [(k, p.match(path)[1]) for k, p in sorted(patterns.items()) if p.match(path)[0] and k != f"table:{path}"]
             if len(matching) != 1:
                 unresolved.append(f"{path} ({'no definition names it as a copy' if not matching else 'a copy of ' + ' and '.join(k[6:] for k, _ in matching)})")
                 continue
             key, tenant = matching[0][0], tenant or matching[0][1]
         if not tenant:
-            unresolved.append(f"{path or named} (no tenant: give one, or a {TENANT} part in the definition's pattern)")
+            unresolved.append(f"{path or definition_named} (no tenant: give one, or a {TENANT} part in the definition's pattern)")
             continue
+        tenant = names.get(tenant, tenant)
         count = r["rows"] if r.get("rows") is not None else r.get("num_rows")
         require(count is None or (isinstance(count, int) and not isinstance(count, bool) and count >= 0), "coverage", f"{where}: rows is a count")
         first, last = _day(r.get("first")), _day(r.get("last"))

@@ -203,11 +203,28 @@ def dbt_entries(path, select=None) -> list[tuple[str, dict]]:
     return out
 
 
-def import_project(catalog, path, select=None) -> dict:
+def template_items(path, select=None) -> list[dict]:
+    """A project's models as `odcl.templates.detect` reads them: each one's table path and the SQL it was written as,
+    before dbt compiled it, so a macro called once per tenant reads the same but for the tenant."""
+    path = Path(path)
+    manifest = json.loads((path / "manifest.json" if path.is_dir() else path).read_text(encoding="utf-8"))
+    return [{"path": relation_path(n), "file": None, "sql": n.get("raw_code") or n.get("compiled_code")} for n in manifest.get("nodes", {}).values()
+            if n.get("resource_type") == "model" and (not select or n["name"] in select)]
+
+
+def import_project(catalog, path, select=None, templates: bool = False) -> dict:
     """Register a dbt project's models, sources and columns, and retire what the project defined before and no
-    longer does. With `select`, only part of the project is read, so nothing is retired."""
+    longer does. With `select`, only part of the project is read, so nothing is retired. With `templates`, models
+    written alike once per tenant the catalog knows are registered as copies of one template definition."""
     entries = dbt_entries(path, select)
     projects = {p["source"].get("project") for _, p in entries if isinstance(p.get("source"), dict) and p["source"].get("tool") == "dbt"}
     with catalog.importing("dbt", scope=None if select else {"project": sorted(p for p in projects if p)}, merge=False) as imp:
         imp.extend(entries)
-    return imp.result
+    if not templates:
+        return imp.result
+    from . import templates as of_templates
+    from .tenants import aliases
+    with catalog.db.transaction():
+        found = of_templates.write(catalog, of_templates.detect(template_items(path, select), aliases(catalog)))
+    assert imp.result is not None
+    return {**imp.result, "templates": found["templates"], "skipped": [*imp.result["skipped"], *found["skipped"]]}
