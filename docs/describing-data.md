@@ -67,6 +67,73 @@ uv run odcl docs warehouse.sales.orders.status_code
 
 The web page has a page for each document, with its links grouped by section and its text shown as text; nothing in a page runs. Every entry has a "Documented in" panel, and search finds documents. The MCP server has a `documents_for` tool, and `find_data` returns documents. `Catalog.put("document", …)` and `odcl.docs.import_docs` are the Python interface.
 
+### Traps and other typed claims
+
+What a page says about an entry can say what kind of statement it is. Give the `describes` item a `kind`, and a `severity` if it matters how much:
+
+```yaml
+odcl:
+  describes:
+    - key: table:warehouse.hr.pay_summary
+      kind: trap                  # trap | vocab | stat | coverage
+      severity: high              # high | medium | low; a claim that names none counts as medium
+      section: traps
+      says: "Sounds like every pay line, but holds only salaried staff"
+    - key: column:warehouse.hr.pay_codes.code
+      kind: vocab
+      says: "REG = regular hours, OT = overtime"
+    - key: column:warehouse.hr.pay_codes.code
+      kind: trap
+      says: "Codes are reused across tenants"
+```
+
+| Kind | What it says |
+|---|---|
+| `trap` | Something that looks right and is not: a table that sounds like the one you want and holds something else, a code that means two things |
+| `vocab` | What a value or a word means |
+| `stat` | A number someone measured |
+| `coverage` | How much of the data it holds: which rows, which period, which tenants |
+
+- **Traps come first.** A table's or column's page opens with a "Known traps" panel. `odcl find` and `find_data` put a result's `traps` before everything else it says. `odcl show` and `get_entry` do the same. `odcl docs` and `documents_for` list one row per claim, traps first and the worst first. So a person or an agent meets the trap before writing the query.
+- **Who a trap reaches.** A column also gets its table's traps, and a table its columns', since either is what a query of it meets. Each trap names the entry the page said it of (`on`).
+- **Several claims about one entry.** Each typed item is its own claim, with its own section and line. Items without a `kind` are still read together as one, as before.
+- **What is checked.** A `kind` or `severity` that is not one of those, a severity without a kind, or a typed claim that says nothing is refused, and nothing of that import is written.
+- **A trap follows its page.** Edit the page and import it again to change or remove one. A trap on an entry redefined since the page said it is marked so.
+
+### Joins with evidence
+
+A [foreign key](importing.md#foreign-keys) says a join is exact. Most joins people rely on are measured, not declared, and some joins that look right do not work. A page records both under `joins`:
+
+```yaml
+odcl:
+  joins:
+    - on:
+        - warehouse.hr.pay_lines.tenant_id = warehouse.hr.pay_codes.tenant_id
+        - warehouse.hr.pay_lines.pay_code = warehouse.hr.pay_codes.code
+      match_rate: 0.974           # the share of the left side's rows that found a match: 0 to 1, or "97.4%"
+      tenant: acme                # where it was measured
+      measured: 2026-11-02
+      section: joins
+      query: "SELECT COUNTIF(c.code IS NOT NULL) / COUNT(*) FROM pay_lines l LEFT JOIN pay_codes c USING (tenant_id, code)"
+    - on: warehouse.hr.pay_lines.pay_code = warehouse.hr.pay_codes.code
+      works: false                # a join that does not work
+      match_rate: 31%
+      says: "Codes are reused across tenants: join on tenant_id as well"
+```
+
+```sh
+uv run odcl joins list warehouse.hr.pay_codes
+uv run odcl joins record warehouse.hr.staff.manager_id=warehouse.hr.staff.id --rate 88% --tenant acme --query "$(cat measure.sql)"
+uv run odcl joins record warehouse.hr.pay_lines.pay_code=warehouse.hr.pay_codes.code --fails --says "reused across tenants"
+uv run odcl joins retract 7
+```
+
+- **What a join holds.** The column pairs (every left column of one table, every right column of another, or of the same one), whether it works, the match rate, the tenant, the query, the date and one line of `says`. A join that does not work says why, or the rate that shows it.
+- **Where it shows.** On both tables and on each column of the join: a "Joins" section on the web page, `joins` in `odcl show` and `get_entry`, `odcl joins list`, `GET /v1/entries/{key}/joins` and the `joins_for` MCP tool. Joins that do not work come first, and are listed in "Known traps" as well.
+- **From a page.** A page's joins are current while that revision of the page is: edit the page and import it again to change them, and a retired page's joins are gone. A column the catalog does not have is reported as not found, like a `describes` key, and that join is left out.
+- **By hand, or by an agent.** `odcl joins record`, `POST /v1/joins` and the `record_join` MCP tool (with `--allow-writes`) keep one as an editor, measured today unless it says when. The newest of the same columns and tenant stands; `odcl joins retract` takes one back.
+- **Redefined since.** Each column is pinned to the revision it had, so a join whose columns were redefined later says so.
+
 **A model version can rely on a document**, such as a finding about how a field behaves. The training manifest lists it under `relied_on` (a document key, or `{"document", "digest" or "revision", "why"}`), or `odcl rely MODEL --version V DOCUMENT… --why TEXT` records it afterwards. Each is pinned at one revision: the one the manifest names or whose content digest it gives, else the one current when the training task ended. When the page is corrected later, `odcl explain model`, the model and document pages and `odcl overview` say which model versions used the old text.
 
 ## Privacy
