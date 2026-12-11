@@ -2,4 +2,4 @@
 from .store import Catalog, CatalogError, migrate
 
 __all__ = ["Catalog", "CatalogError", "migrate"]
-__version__ = "0.7.1"
+__version__ = "0.7.2"
