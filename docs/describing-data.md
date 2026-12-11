@@ -66,7 +66,7 @@ uv run odcl docs warehouse.sales.orders.status_code
 - **One transaction.** Every file of one import is written together.
 - **Staying current.** See [Keeping documents in step with a repository](#keeping-documents-in-step-with-a-repository).
 
-The web page has a page for each document, with its links grouped by section and its text shown as text; nothing in a page runs. Every entry has a "Documented in" panel, and search finds documents. The MCP server has a `documents_for` tool, and `find_data` returns documents. `Catalog.put("document", …)` and `odcl.docs.import_docs` are the Python interface.
+The web page has a page for each document, with its links grouped by section and its Markdown drawn as a page: headings, lists, tables, code blocks, quotes and links. A link to another imported page opens that page in the catalog, and a link to a heading jumps to it. Nothing in a page runs: HTML in the file is shown as text and images are shown as links. Every entry has a "Documented in" panel, and search finds documents. The MCP server has a `documents_for` tool, and `find_data` returns documents. `Catalog.put("document", …)` and `odcl.docs.import_docs` are the Python interface.
 
 ### Keeping documents in step with a repository
 
