@@ -7,6 +7,8 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+## 0.7.2 (2026-12-11)
+
 - A document's page on the web page now draws its Markdown instead of showing it as text: headings, bold, italic,
   inline code, links, nested and numbered lists, task lists, tables, quotes, rules and code blocks. A link to another
   imported page opens that page in the catalog, a link to a heading jumps to it, and the Headings list is clickable.
