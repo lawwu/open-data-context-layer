@@ -647,7 +647,7 @@ async function searchPage(params) {
         measuredLine(r.measured) ? h("span", { class: "muted" }, ` · ${measuredLine(r.measured)}`) : null, r.retired ? [" ", retiredBadge()] : null),
       (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t),
         t.on !== r.key ? h("span", { class: "muted" }, ` · about ${t.on.split(".").pop()}`) : null)),
-      r.description ? h("p", {}, r.description) : null))) : h("p", { class: "muted" }, "Nothing matches every word."));
+      r.description ? h("p", {}, plainWords(r)) : null))) : h("p", { class: "muted" }, "Nothing matches every word."));
 }
 
 async function entryPage(key, params = new URLSearchParams()) {
@@ -811,27 +811,137 @@ function documentedIn(entry) {
       : h("p", { class: "muted" }, "No document describes this yet."));
 }
 
-// Markdown shown as text: headings, code blocks and paragraphs become elements, but nothing in the file is parsed as HTML
-function markdownAsText(source) {
-  const out = [];
-  let paragraph = [], code = null;
-  const flush = () => { if (paragraph.length) out.push(h("p", {}, paragraph.join(" "))); paragraph = []; };
-  for (const line of source.split("\n")) {
-    if (/^\s{0,3}(```|~~~)/.test(line)) {
-      if (code === null) { flush(); code = []; } else { out.push(h("pre", { class: "card mono" }, code.join("\n"))); code = null; }
-      continue;
+// ---- Markdown ---------------------------------------------------------------------------------------------------
+// A page's Markdown drawn as elements. Nothing in the file is parsed as HTML and no image is fetched: every node is
+// made here, and a link goes only to http(s), mailto, a heading of this page or another page in the catalog.
+function markdown(source, doc = {}) {
+  const anchors = (doc.headings || []).map((x) => x.anchor);
+  const repo = doc.key && doc.path && doc.key.endsWith(`/${doc.path}`) ? doc.key.slice(0, -doc.path.length) : null;  // "document:<repo>/"
+  const fileUrl = /^https?:\/\//.test(doc.url || "") ? doc.url : null;
+  let headingNo = 0;
+
+  const toHeading = (id) => (event) => { event.preventDefault(); document.getElementById(`md-${id}`)?.scrollIntoView({ block: "start" }); };
+  function link(target, children) {
+    const [path, hash = ""] = target.split("#");
+    if (/^(https?:\/\/|mailto:)/i.test(target)) return h("a", { href: target, target: "_blank", rel: "noopener noreferrer" }, children);
+    if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("//")) return h("span", {}, children);  // javascript:, data: and the like stay text
+    if (!path) return h("a", { href: `#${hash}`, onclick: toHeading(hash) }, children);
+    if (repo && !path.startsWith("/")) {
+      const parts = doc.path.split("/").slice(0, -1);
+      for (const part of path.split("/")) { if (part === "..") parts.pop(); else if (part && part !== ".") parts.push(part); }
+      if (/\.md$/i.test(path)) return h("a", { href: entryHref(repo + parts.join("/")) }, children);
     }
-    if (code !== null) { code.push(line); continue; }
-    const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-    if (heading) { flush(); out.push(h(`h${Math.min(heading[1].length + 2, 6)}`, {}, heading[2])); continue; }
-    if (!line.trim()) { flush(); continue; }
-    if (/^\s*\|/.test(line)) { flush(); out.push(h("pre", { class: "mono table-text" }, line)); continue; }
-    paragraph.push(line.trim());
+    if (fileUrl) { try { return h("a", { href: new URL(target, fileUrl).href, target: "_blank", rel: "noopener noreferrer" }, children); } catch { /* not an address */ } }
+    return h("span", {}, children);
   }
-  flush();
-  if (code !== null) out.push(h("pre", { class: "card mono" }, code.join("\n")));
-  return out;
+
+  // The first of these that matches earliest wins; code is first so nothing inside it is read as Markdown.
+  const INLINE = [
+    [/`+/, (m, rest) => { const end = rest.indexOf(m[0], m[0].length); return end < 0 ? null : [h("code", {}, rest.slice(m[0].length, end).replace(/^ (.*) $/, "$1")), end + m[0].length]; }],
+    [/\\([\\`*_{}[\]()#+\-.!|<>~])/, (m) => [m[1], m[0].length]],
+    [/!\[([^\]]*)\]\(\s*<?((?:[^()\s<>]|\([^()\s]*\))+)>?(?:\s+"[^"]*")?\s*\)/, (m) => [link(m[2], `${m[1] || "image"} (image)`), m[0].length]],
+    [/\[((?:[^\[\]]|\[[^\]]*\])+)\]\(\s*<?((?:[^()\s<>]|\([^()\s]*\))+)>?(?:\s+"[^"]*")?\s*\)/, (m) => [link(m[2], inline(m[1])), m[0].length]],
+    [/<((?:https?:\/\/|mailto:)[^>\s]+)>/, (m) => [link(m[1], m[1].replace(/^mailto:/, "")), m[0].length]],
+    [/\bhttps?:\/\/[^\s<>]*[^\s<>.,;:!?)'"\]]/, (m) => [link(m[0], m[0]), m[0].length]],
+    [/(\*\*|__)(?=\S)([\s\S]*?\S)\1/, (m) => [h("strong", {}, inline(m[2])), m[0].length]],
+    [/~~(?=\S)([\s\S]*?\S)~~/, (m) => [h("del", {}, inline(m[1])), m[0].length]],
+    [/\*(?=\S)([^*]*?\S)\*|(?<![A-Za-z0-9])_(?=\S)([^_]*?\S)_(?![A-Za-z0-9])/, (m) => [h("em", {}, inline(m[1] ?? m[2])), m[0].length]],
+    [/<br\s*\/?>| {2,}\n|\\\n/, (m) => [h("br"), m[0].length]],
+  ];
+  function inline(text) {
+    const out = [];
+    let rest = text;
+    while (rest) {
+      let best = null;
+      for (const [pattern, make] of INLINE) {
+        const m = pattern.exec(rest);
+        if (m && (!best || m.index < best.m.index)) best = { m, make };
+      }
+      if (!best) break;
+      const made = best.make(best.m, rest.slice(best.m.index));
+      out.push(rest.slice(0, best.m.index) + (made ? "" : best.m[0]));
+      if (made) out.push(made[0]);
+      rest = rest.slice(best.m.index + (made ? made[1] : best.m[0].length));
+    }
+    out.push(rest);
+    return out.filter((x) => x !== "");
+  }
+
+  const cells = (line) => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  const DIVIDER = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)/;
+  const startsBlock = (line) => /^\s{0,3}(```|~~~|#{1,6}\s|>)/.test(line) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line) || ITEM.test(line);
+
+  function blocks(lines) {
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i += 1; continue; }
+      const fence = /^\s{0,3}(```+|~~~+)\s*([\w+-]*)/.exec(line);
+      if (fence) {
+        const code = [];
+        for (i += 1; i < lines.length && !new RegExp(`^\\s{0,3}${fence[1]}+\\s*$`).test(lines[i]); i += 1) code.push(lines[i]);
+        i += 1;
+        out.push(h("pre", { class: "mono" }, h("code", fence[2] ? { "data-language": fence[2] } : {}, code.join("\n"))));
+        continue;
+      }
+      if (/^\s{0,3}<!--/.test(line)) { while (i < lines.length && !lines[i].includes("-->")) i += 1; i += 1; continue; }
+      const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+      if (heading) {  // a page's own headings start under this page's "Page" heading
+        const id = anchors[headingNo++];
+        out.push(h(`h${Math.min(heading[1].length + 2, 6)}`, { class: `md-h${heading[1].length}`, id: id ? `md-${id}` : null }, inline(heading[2])));
+        i += 1; continue;
+      }
+      if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push(h("hr")); i += 1; continue; }
+      if (/^\s{0,3}>/.test(line)) {
+        const quoted = [];
+        for (; i < lines.length && lines[i].trim() && (/^\s{0,3}>/.test(lines[i]) || !startsBlock(lines[i])); i += 1) quoted.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+        out.push(h("blockquote", {}, blocks(quoted)));
+        continue;
+      }
+      if (line.includes("|") && i + 1 < lines.length && DIVIDER.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+        const head = cells(line), align = cells(lines[i + 1]).map((c) => (c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : null));
+        const rows = [];
+        for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes("|"); i += 1) rows.push(cells(lines[i]));
+        const cell = (tag, text, n) => h(tag, { class: align[n] ? `md-${align[n]}` : null, scope: tag === "th" ? "col" : null }, inline(text || ""));
+        out.push(h("div", { class: "md-table" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((c, n) => cell("th", c, n)))),
+          h("tbody", {}, rows.map((r) => h("tr", {}, head.map((_, n) => cell("td", r[n], n))))))));
+        continue;
+      }
+      const first = ITEM.exec(line);
+      if (first && first[1].length < 4) {
+        const ordered = /\d/.test(first[2]), indent = first[1].length, items = [];
+        while (i < lines.length) {
+          const m = ITEM.exec(lines[i]);
+          if (!m || m[1].length !== indent || /\d/.test(m[2]) !== ordered) break;
+          const width = m[0].length, body = [lines[i].slice(width)];
+          for (i += 1; i < lines.length; i += 1) {  // what is indented under the item, and blank lines between such lines, are its own
+            const blank = !lines[i].trim(), deep = /^\s*/.exec(lines[i])[0].length;
+            if (blank) { const next = lines.slice(i + 1).find((x) => x.trim()); if (next === undefined || /^\s*/.exec(next)[0].length <= indent) break; body.push(""); continue; }
+            if (deep <= indent && startsBlock(lines[i])) break;
+            body.push(deep > indent ? lines[i].slice(Math.min(deep, width)) : lines[i]);
+          }
+          const task = /^\[([ xX])\]\s+/.exec(body[0]);
+          if (task) body[0] = body[0].slice(task[0].length);
+          const made = blocks(body), only = made.length && made[0].tagName === "P" && !made.slice(1).some((x) => x.tagName === "P");
+          items.push(h("li", { class: task ? "md-task" : null }, task ? [h("input", { type: "checkbox", disabled: true, checked: task[1] !== " " }), " "] : null,
+            only ? [...made[0].childNodes] : null, made.slice(only ? 1 : 0)));
+        }
+        out.push(h(ordered ? "ol" : "ul", ordered && parseInt(first[2], 10) !== 1 ? { start: parseInt(first[2], 10) } : {}, items));
+        continue;
+      }
+      const para = [line.replace(/^\s+/, "")];
+      for (i += 1; i < lines.length && lines[i].trim() && !startsBlock(lines[i]) && !(lines[i].includes("|") && i + 1 < lines.length && DIVIDER.test(lines[i + 1])); i += 1) para.push(lines[i].replace(/^\s+/, ""));
+      out.push(h("p", {}, inline(para.join("\n"))));
+    }
+    return out;
+  }
+  return blocks(String(source).replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n"));
 }
+
+// A document's description is its first paragraph, which is Markdown: as words alone where it sits among other entries.
+const plainWords = (entry) => (entry.kind === "document" && entry.description ? markdown(entry.description).map((b) => b.textContent).join(" ") : entry.description);
 
 function documentPage(d) {
   const safeUrl = /^https?:\/\//.test(d.url || "") ? d.url : null;
@@ -845,7 +955,7 @@ function documentPage(d) {
   render(
     h("div", {}, kindBadge("document"), d.doc_kind ? [" ", h("span", { class: "badge" }, d.doc_kind)] : null, d.retired ? [" ", h("span", { class: "status warning" }, "retired")] : null),
     h("h1", {}, d.title),
-    d.description ? h("p", { class: "sub" }, d.description) : null,
+    d.description ? markdown(d.description, d).filter((b) => b.tagName === "P").slice(0, 1).map((b) => h("p", { class: "sub" }, [...b.childNodes])) : null,
     h("div", { class: "card" }, facts([
       ["Key", h("code", {}, d.key)], ["Owner", d.owner], ["Kind", d.doc_kind],
       ["File", safeUrl ? h("a", { href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, d.path, " ↗") : d.path],
@@ -865,11 +975,11 @@ function documentPage(d) {
       joinRows(d.joins.map((j) => ({ ...j, on: j.on.map(([left, right]) => ({ left, right })) })))] : null,
     unresolved.length ? [h("h2", {}, `Not found (${unresolved.length})`),
       unresolved.map((u) => h("div", { class: "missing" }, "△ ", u.startsWith("section ") ? `names a ${u} that the page has no heading for` : u.startsWith("join ") ? `says a ${u}` : `names ${u}, which the catalog does not have`))] : null,
-    d.headings.length ? [h("h2", {}, "Headings"), h("ul", {}, d.headings.map((x) => h("li", { style: null }, "  ".repeat(x.level - 1), x.text, " ", h("code", { class: "muted" }, `#${x.anchor}`))))] : null,
+    d.headings.length ? [h("h2", {}, "Headings"), h("ul", {}, d.headings.map((x) => h("li", { class: `md-level-${Math.min(x.level, 6)}` }, h("a", { href: `#${x.anchor}`, onclick: (e) => { e.preventDefault(); document.getElementById(`md-${x.anchor}`)?.scrollIntoView({ block: "start" }); } }, x.text), " ", h("code", { class: "muted" }, `#${x.anchor}`))))] : null,
     (d.relied_on_by || []).length ? [h("h2", {}, `Relied on by (${d.relied_on_by.length})`),
       table(["Model version", "Revision", "For", ""], d.relied_on_by.map((r) => [h("a", { href: `#/model/${enc(r.model)}/${enc(r.version)}` }, `${r.model} ${r.version}`),
         h("code", {}, r.revision), r.why || "", r.changed_since ? h("span", { class: "status warning", title: "The page was corrected after this version relied on it" }, "△ corrected since") : ""]))] : null,
-    h("h2", {}, "Page"), h("div", { class: "card markdown" }, markdownAsText(d.text || "")),
+    h("h2", {}, "Page"), h("div", { class: "card markdown" }, markdown(d.text || "", d)),
     h("h2", {}, "History"), table(["Revision", "By", "When"], d.history.map((r) => [h("code", {}, r.revision), r.registered_by, when(r.at)])));
 }
 
@@ -1400,7 +1510,7 @@ const palette = (() => {
       h("p", { class: `palette-title${lineage ? " mono" : ""}` }, lineage ? short(r.key) : r.title),
       (r.traps || []).slice(0, 3).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t))),
       standsNote(r) ? h("p", { class: "muted" }, standsNote(r)) : null,
-      r.description ? h("p", { class: "palette-description" }, r.description) : null, facts,
+      r.description ? h("p", { class: "palette-description" }, plainWords(r)) : null, facts,
       h("div", { class: "palette-actions" },
         h("a", { href: entryHref(r.key) }, "Open"), lineage ? h("a", { href: `#/lineage/${enc(r.key)}` }, "Explore lineage") : null,
         lineage ? h("button", { type: "button", onclick: usedBy }, "Used by") : null,
@@ -1409,7 +1519,7 @@ const palette = (() => {
       more);
     loaded.then((e) => {
       if (!e || !still()) return;
-      if (!r.description && e.description) facts.before(h("p", { class: "palette-description" }, e.description));
+      if (!r.description && e.description) facts.before(h("p", { class: "palette-description" }, plainWords(e)));
       const said = [e.layer, e.dtype, e.owner ? `owner ${e.owner}` : null, lineage && e.used_by.length ? `used by ${plural(e.used_by.length, "project")}` : null,
                     e.kind === "project" ? `uses ${plural(e.uses.length, "entry", "entries")}` : null].filter(Boolean);
       facts.replaceChildren(said.join(" · "), said.length ? " · " : "", "revised ", when(e.at));

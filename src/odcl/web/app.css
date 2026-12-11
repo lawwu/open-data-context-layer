@@ -132,9 +132,32 @@ pre { white-space: pre-wrap; overflow-wrap: break-word; margin: 0; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 a.console { font-size: 12px; white-space: nowrap; }
 .console-row { margin-top: 10px; }
-.markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: 16px 0 6px; font-size: 15px; }
-.markdown p { margin: 6px 0; }
-.markdown pre.table-text { margin: 0; border: 0; padding: 0 4px; }
+/* a document's page, drawn from its Markdown */
+.markdown { max-width: 860px; line-height: 1.6; overflow-wrap: break-word; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: 22px 0 8px; line-height: 1.3; scroll-margin-top: 72px; }
+.markdown .md-h1 { font-size: 22px; }
+.markdown .md-h2 { font-size: 18px; padding-bottom: 4px; border-bottom: 1px solid var(--grid); }
+.markdown .md-h3 { font-size: 16px; }
+.markdown .md-h4, .markdown .md-h5, .markdown .md-h6 { font-size: 14px; }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown pre, .markdown .md-table { margin: 10px 0; }
+.markdown ul, .markdown ol { padding-left: 24px; }
+.markdown li { margin: 3px 0; }
+.markdown li > ul, .markdown li > ol { margin: 3px 0; }
+.markdown li.md-task { list-style: none; margin-left: -20px; }
+.markdown code { padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--ink) 7%, transparent); }
+.markdown pre { padding: 12px 14px; border-radius: 8px; border: 1px solid var(--grid); background: var(--page); white-space: pre; overflow-x: auto; line-height: 1.45; }
+.markdown pre code { padding: 0; background: none; }
+.markdown blockquote { padding: 2px 14px; border-left: 3px solid var(--axis); color: var(--ink-2); }
+.markdown hr { border: 0; border-top: 1px solid var(--grid); margin: 18px 0; }
+.markdown .md-table { overflow-x: auto; }
+.markdown table { width: auto; }
+.markdown th, .markdown td { padding: 5px 12px; border: 1px solid var(--grid); }
+.markdown .md-center { text-align: center; }
+.markdown .md-right { text-align: right; font-variant-numeric: tabular-nums; }
+.md-level-2 { margin-left: 16px; } .md-level-3 { margin-left: 32px; } .md-level-4 { margin-left: 48px; } .md-level-5 { margin-left: 64px; } .md-level-6 { margin-left: 80px; }
+.markdown th { background: color-mix(in srgb, var(--ink) 4%, transparent); }
 .account a { color: var(--ink-2); white-space: nowrap; }
 .notice { border: 1px solid var(--ring); border-radius: 8px; padding: 8px 16px; margin: 12px 0; background: var(--surface); }
 .notice pre { user-select: all; overflow-x: auto; }
