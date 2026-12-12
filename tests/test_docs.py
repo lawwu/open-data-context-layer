@@ -117,6 +117,16 @@ def test_search_finds_a_page_by_a_word_in_its_body_or_headings(catalog, kb):
     assert PAGE in [r["key"] for r in catalog.find("order status", kind="document")]
 
 
+def test_a_page_found_says_which_section_holds_the_words_with_an_excerpt(catalog, kb):
+    load(catalog, kb)
+    match = catalog.find("refund reopens")[0]["match"]
+    assert (match["section"], match["heading"]) == ("refund-handling", "Refund handling")
+    assert match["excerpt"].startswith("**refund** **reopens** an order")
+    cancelled = next(r for r in catalog.find("cancellations") if r["key"] == PAGE)["match"]  # by its stem, in a table under its heading
+    assert cancelled["section"] == "status-codes" and "**Cancelled**" in cancelled["excerpt"]
+    assert "match" not in catalog.find("status code", kind="column")[0]  # only a document says where in it
+
+
 def test_git_supplies_the_commit_and_web_address(catalog, kb):
     import subprocess
     git = lambda *a: subprocess.run(["git", "-C", str(kb), *a], check=True, capture_output=True, text=True)  # noqa: E731
