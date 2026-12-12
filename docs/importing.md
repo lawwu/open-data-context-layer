@@ -81,6 +81,7 @@ table:my-project.features.shift_inputs  1,204,551 rows · 3.4 GB · modified 202
 - **Where it shows.** `odcl show` and `get_entry` say `measured` on a table (null when nothing was measured). `odcl find`, `find_data` and the tables list say its rows, bytes and when it was last modified on each table that has a reading. A table's page lists them with its other facts, and the tables page has Rows and Size columns.
 - **Unknown is not zero.** Every number is optional. A view has no row count, and a number the source did not give stays absent.
 - **History is how the table changed.** A reading is kept when it differs from the newest one for that table. One that finds the same numbers only moves `checked_at`, so importing every hour does not add a row an hour.
+- **Backfills.** Identical readings keep a single history row with its first observation and last confirmation. Intermediate confirmation times allow a later import to split that interval. For example, confirming 100 rows on Monday and Wednesday and then importing Tuesday's 80 rows produces three readings and leaves Wednesday current.
 - **From anything.** `--measurements FILE`, `POST /v1/measurements` (`{"source", "rows": […]}`) and `odcl.measurements.record` take one object per table, as an importer: `table`, and any of `rows`, `bytes`, `modified`, `partitions`, `expires`, `storage` (an object of byte counts) and `observed_at`. A table that is not registered is named in the result (`unresolved`) and the rest is kept.
 - **From Sounding.** A table as `sounding export` prints it is read as it is (`fqn`, `num_rows`, `num_bytes`, `num_partitions`, `storage`), so a harvest someone already has fills this in without a call to BigQuery:
 
@@ -265,8 +266,8 @@ uv run odcl import --coverage pay_lines.jsonl --definition core.hr.pay_lines --r
 ```
 
 - **Where a row belongs.** `table` is the copy's path; its definition is the one whose pattern matches it, and its tenant what the pattern's `{tenant}` part gives. A row can name either itself (`definition`, `tenant`), and `--definition` names the definition for every row. A row whose definition or tenant cannot be told is reported as `unresolved` and the rest is kept.
-- **What a row holds.** `rows`, `first` and `last` (the dates the data spans), `columns` (names) and `observed_at` are all optional: a row with none of them still says the tenant has the table. A row replaces what was kept for that definition and tenant.
-- **`--replace`** makes the listing everything there is for the definitions it names: tenants it leaves out are removed. Without it, tenants are only added and updated.
+- **What a row holds.** `rows`, `first` and `last` (the dates the data spans), `columns` (names) and `observed_at` are all optional: a row with none of them still says the tenant has the table. The newest observation for each definition and tenant wins, including within a single listing. An omitted timestamp means import time. To correct an observation, submit a replacement at the same timestamp. Older rows count as unchanged.
+- **`--replace`** makes the listing everything there is for the definitions it names: omitted tenants are removed only through the newest observation time in the listing for that definition. Without it, tenants are only added and updated.
 - **From a Sounding harvest.** A table as `sounding export` prints it is a row as it is: `fqn` is the copy's path, `num_rows` its rows, `columns` its columns (nested ones by dotted path) and `harvested_at` when it was observed. So the copies a harvest already holds become the listing, with no query and no call to BigQuery:
 
   ```sh

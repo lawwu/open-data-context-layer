@@ -221,6 +221,11 @@ def evaluate(catalog: Catalog, client, refs: list[str], source_uri: str, objects
         require(exported_rows is not None and footer_rows is not None, "export_rows_differ",
                 f"{', '.join(refs_named)} wrote {exported_files if exported_files is not None else 'an unknown number of'} files and {files} Parquet "
                 "object(s) are recorded; the row counts that would show they hold the same rows are not known")
+    # Compare original expressions above. Apply capture policy to every path, including partial lineage.
+    for trace in traced.values():
+        expression = trace["expression"]
+        safe = lineage.template(f"SELECT {expression}", DIALECT) if sql == "templates" and expression else None
+        trace["expression"] = safe.removeprefix("SELECT ") if safe and safe.startswith("SELECT ") else None
     return {"jobs": jobs, "jobs_named": refs_named, "fields": traced, "filters": filters, "own_output": own,
             "exported_files": exported_files, "files": files, "rows": exported_rows, "not_counted": others}
 

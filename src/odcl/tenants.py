@@ -542,7 +542,7 @@ def _month(day) -> str:
     return day.isoformat()[:7]
 
 
-def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit: int = 100, rows: bool = True) -> dict:
+def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit: int = 100, rows: bool = True, offset: int = 0) -> dict:
     """A definition's tenants. Roll-ups first: how many tenants have it (`tenants`: by a registered copy or the
     coverage listing) and what their data spans (`coverage`), the
     facts that differ by tenant as one row each (`rollups`), and where copies' columns differ from the definition's
@@ -552,6 +552,7 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
     key = catalog.resolve(name, ("table", "column"))
     place = places(catalog, [key])[key]
     table, tenant = place["table"], named(catalog, tenant)
+    require(isinstance(offset, int) and offset >= 0, "offset", "offset must be nonnegative")
     require(isinstance(limit, int) and 1 <= limit <= 5000, "limit", "limit is between 1 and 5000")
     if not place["is_definition"]:
         raise CatalogError("tenant", f"{key} is a copy of {place['definition_table']}: ask about that" if place["definition_table"] else
@@ -628,7 +629,7 @@ def for_definition(catalog: Catalog, name: str, tenant: str | None = None, limit
         ordered = [r for r in ordered if r["tenant"] == tenant]
         if not ordered:
             raise CatalogError("not_found", f"{key} has nothing for tenant {tenant}: no copy, no coverage and no fact names it")
-    return {**out, "rows": ordered[:limit], "more": len(ordered) > limit}
+    return {**out, "rows": ordered[offset:offset + limit], "more": len(ordered) > offset + limit}
 
 
 # ---- coverage: which tenants have a definition's table ------------------------------------------------------------
@@ -713,25 +714,36 @@ def record_coverage(catalog: Catalog, rows: list[dict], definition: str | None =
             seen = datetime.fromisoformat(str(seen).replace("Z", "+00:00")) if seen else None
         except ValueError:
             raise CatalogError("coverage", f"{where}: observed_at {seen!r} is not a time") from None
+        at = (seen if seen.tzinfo else seen.replace(tzinfo=timezone.utc)) if seen else datetime.now(timezone.utc)
+        if (key, tenant) in wanted and wanted[key, tenant]["observed_at"] > at:
+            continue
         wanted[(key, tenant)] = {"path": path, "row_count": count, "first_date": first, "last_date": last, "columns": _column_names(r.get("columns"), where),
-                                 "observed_at": (seen if seen.tzinfo else seen.replace(tzinfo=timezone.utc)) if seen else None}
+                                 "observed_at": at}
     out = {"added": 0, "changed": 0, "unchanged": 0, "removed": 0}
     with catalog.db.transaction():
+        catalog._lock_entries({k for k, _ in wanted})
         kept = {(r["definition_key"], r["tenant"]): r for r in catalog.db.execute(
             "SELECT * FROM tenant_coverage WHERE definition_key = ANY(%s) FOR UPDATE", (sorted({k for k, _ in wanted}),))}
         for (key, tenant), said in wanted.items():
             before = kept.get((key, tenant))
+            if before and before["observed_at"] > said["observed_at"]:
+                out["unchanged"] += 1
+                continue
             same = before is not None and all(before[f] == said[f] for f in ("path", "row_count", "first_date", "last_date", "columns"))
             out["added" if before is None else "unchanged" if same else "changed"] += 1
             catalog.db.execute("""
                 INSERT INTO tenant_coverage (definition_key, tenant, path, row_count, first_date, last_date, columns, observed_at, recorded_by)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, coalesce(%s, now()), %s)
                 ON CONFLICT (definition_key, tenant) DO UPDATE SET path = excluded.path, row_count = excluded.row_count, first_date = excluded.first_date,
-                  last_date = excluded.last_date, columns = excluded.columns, observed_at = excluded.observed_at, recorded_by = excluded.recorded_by""",
+                  last_date = excluded.last_date, columns = excluded.columns, observed_at = excluded.observed_at, recorded_by = excluded.recorded_by
+                WHERE excluded.observed_at >= tenant_coverage.observed_at""",
                                (key, tenant, said["path"], said["row_count"], said["first_date"], said["last_date"],
                                 Jsonb(said["columns"]) if said["columns"] is not None else None, said["observed_at"], catalog.actor))
         if replace:
-            gone = [pair for pair in kept if pair not in wanted]
+            through = {}
+            for (definition_key, _), sample in wanted.items():
+                through[definition_key] = max(sample["observed_at"], through.get(definition_key, sample["observed_at"]))
+            gone = [pair for pair in kept if pair not in wanted and kept[pair]["observed_at"] <= through[pair[0]]]
             for key, tenant in gone:
                 catalog.db.execute("DELETE FROM tenant_coverage WHERE definition_key = %s AND tenant = %s", (key, tenant))
             out["removed"] = len(gone)

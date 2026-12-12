@@ -8,25 +8,30 @@
 uv run odcl serve            # http://127.0.0.1:8080/
 ```
 
+Search, Tables, Runs and tenant lists load a page at a time. **Show more** and the Tables page selector keep the current filters. The corresponding API and CLI operations accept `limit` and a zero-based `offset` after filtering and sorting. For example, `odcl tables --layer gold --limit 100 --offset 100` lists the second hundred matches. The unpaged Tables API still returns all matches by default.
+
+A change badge opens the comparison with that project's recorded use. General revision history stays on the same page. Entry details and known traps appear first. A section that fails to load has its own retry button.
+
 The web page has a page each for Tables (filtered by layer and system), Projects, Model versions and Runs. Each entry has its own page with its lineage graph, columns, the projects that use it and its history. Wherever the page shows a Google resource (a BigQuery table, snapshot or job, a Dataform invocation, a Vertex AI pipeline run, a Cloud Storage object or folder) it links to it in the Google Cloud console. A project's page lists its model versions, and each model version and dataset version is traced back to the raw columns. Columns are found by search or from their table. The same server answers a JSON API, and every read returns exactly what the Python operation of the same name returns:
 
 | Route | Answers |
 |---|---|
-| `GET /v1/search?q=&kind=&layer=&tenant=&copies=` | `find` |
+| `GET /v1/search?q=&kind=&layer=&tenant=&copies=&limit=&offset=` | `find` |
 | `GET /v1/entries/{key}?tenant=` | `get`; a definition read for one tenant with `tenant=` |
 | `GET /v1/entries/{key}/lineage?direction=up\|down\|both` | `lineage` |
 | `GET /v1/entries/{key}/used-by` | `used_by` |
-| `GET /v1/tables?layer=&system=&copies=` | `tables` |
+| `GET /v1/tables?layer=&system=&copies=&sort=&limit=&offset=` | `tables` |
 | `GET /v1/tables/page?layer=&system=&sort=&limit=100&offset=0` | `table_page`: one page of the tables, with `total` and the `layers` and `systems` to choose from; what the web page's list reads |
+| `GET /v1/impact?project=` | outstanding changes, retirements and failures for the project |
 | `GET /v1/projects` | `projects` |
-| `GET /v1/projects/{name}/uses?upstream=true` | `uses` |
+| `GET /v1/projects/{name}/uses?upstream=true&revision=` | `uses` |
 | `GET /v1/query-history?table=&since=7d&patterns=true` | `table_history` |
 | `GET /v1/datasets/{reference}/trace` | `explain_dataset` |
 | `GET /v1/models?project=`, `GET /v1/models/{name}/versions/{version}/trace` | `models`, `explain_model` |
-| `GET /v1/runs?system=` | `runs` |
+| `GET /v1/runs?system=&limit=&offset=` | `runs` |
 | `GET /v1/entries/{key}/joins?tenant=` | `joins.for_entry`: the joins measured on a table or through a column |
 | `GET /v1/entries/{key}/measurements?limit=` | `measurements.for_entry`: a table's rows, size and freshness, the newest reading first |
-| `GET /v1/entries/{key}/tenants?tenant=&limit=` | `tenants`: which tenants have a definition's table, what differs between them summed up, then each tenant |
+| `GET /v1/entries/{key}/tenants?tenant=&limit=&offset=` | `tenants`: which tenants have a definition's table, what differs between them summed up, then each tenant |
 | `GET /v1/overview` | `overview` |
 | `GET /v1/operations` | every route here, the role it needs and the fields it takes |
 | `POST /api/v1/lineage` | an OpenLineage event, only with `--accept-lineage` |
