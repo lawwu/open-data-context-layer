@@ -7,6 +7,19 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+- Search finds more of what was meant ([How `find` matches](docs/commands.md#how-find-matches)):
+  - A word also matches by its English stem: `plans` finds `plan`, `cancellations` finds `cancelled`.
+  - An entry the words name ranks above one that only mentions them: `accounts` puts the table named `accounts`
+    above its `account_id` columns.
+  - A misspelt word, in no entry, is read as the nearest registered word, and each result says so in `corrected`.
+  - When nothing holds every word, the entries holding some of them are answered, most words first, each with the
+    words it holds in `matches_only`, rather than nothing.
+  - A document result says where the words are in it, in `match`: its section and an excerpt with the words in bold.
+    The web page shows the excerpt in place of the page's first paragraph.
+  - Added: `corrected`, `matches_only` and `match` on results of `Catalog.find`, `GET /v1/search` and `find_data`.
+    Changed: a search can answer more entries than before, since a word's stem matches too (`accounts` now also finds
+    `account_id`), and in a different order. No migration: the index is unchanged.
+
 ## 0.7.2 (2026-12-11)
 
 - A document's page on the web page now draws its Markdown instead of showing it as text: headings, bold, italic,

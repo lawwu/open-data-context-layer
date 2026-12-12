@@ -637,17 +637,28 @@ async function searchPage(params) {
   const results = await api(`/v1/search?q=${enc(q)}&limit=200${kind ? `&kind=${enc(kind)}` : ""}`);
   const select = h("select", { "aria-label": "Kind", onchange: (e) => { location.hash = `#/search?q=${enc(q)}${e.target.value ? `&kind=${e.target.value}` : ""}`; } },
     ["", "table", "column", "project", "document", "term", "domain"].map((k) => h("option", { value: k, selected: k === kind }, k ? `${k}s` : "everything")));
+  const corrected = results[0]?.corrected, some = results.length && "matches_only" in results[0];
   render(
     h("h1", {}, q ? `Results for “${q}”` : `All ${kind ? `${kind}s` : "entries"}`),
+    corrected ? h("p", { class: "muted" }, `Nothing found for ${Object.keys(corrected).join(", ")}; showing results for ${Object.values(corrected).join(", ")}.`) : null,
+    some ? h("p", { class: "muted" }, "Nothing matches every word; these match some of them.") : null,
     h("div", { class: "controls" }, h("span", { class: "muted" }, plural(results.length, "result")), select),
     results.length ? h("ul", { class: "results" }, results.map((r) => h("li", {},
       h("div", {}, kindBadge(r.kind), " ", h("a", { class: "title", href: entryHref(r.key) }, r.title),
         r.layer ? h("span", { class: "muted" }, ` · ${r.layer}`) : null, r.dtype ? h("span", { class: "muted" }, ` · ${r.dtype}`) : null,
         r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, standsNote(r),
-        measuredLine(r.measured) ? h("span", { class: "muted" }, ` · ${measuredLine(r.measured)}`) : null, r.retired ? [" ", retiredBadge()] : null),
+        measuredLine(r.measured) ? h("span", { class: "muted" }, ` · ${measuredLine(r.measured)}`) : null, r.retired ? [" ", retiredBadge()] : null,
+        r.matches_only?.length ? h("span", { class: "muted" }, ` · only ${r.matches_only.join(", ")}`) : null),
       (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t),
         t.on !== r.key ? h("span", { class: "muted" }, ` · about ${t.on.split(".").pop()}`) : null)),
-      r.description ? h("p", {}, plainWords(r)) : null))) : h("p", { class: "muted" }, "Nothing matches every word."));
+      r.match ? matchLine(r) : r.description ? h("p", {}, plainWords(r)) : null))) : h("p", { class: "muted" }, "Nothing matches any word."));
+}
+
+// Where a document's words are: its section and an excerpt with the words the search matched marked.
+function matchLine(r) {
+  const { section, heading, excerpt } = r.match;
+  return h("p", {}, section ? [heading, " ", h("code", { class: "muted" }, `#${section}`), h("span", { class: "muted" }, " · ")] : null,
+    excerpt.split("**").map((part, n) => (n % 2 ? h("mark", {}, part) : part)));
 }
 
 async function entryPage(key, params = new URLSearchParams()) {

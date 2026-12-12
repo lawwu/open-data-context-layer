@@ -786,6 +786,12 @@ class Catalog:
         """Entries whose name, description, definition, owner or tags hold every word, best match first. Retired
         tables and columns only with `retired`.
 
+        A word matches the beginning of a word, or of its English stem's (`plans` finds `plan`), and an entry named by
+        every word ranks above one that only mentions them. When nothing holds every word, a word that is in no entry
+        is read as the registered word nearest it, and every result says so in `corrected` ({typed: read as}). When
+        nothing holds every word still, the entries that hold some of them are answered, most words first, each with
+        the words it holds in `matches_only`. A document says where the words are in it, in `match` (`search.py`).
+
         A definition stands for its copies: a copy that matches is answered as its definition, once, which says how
         many tenants have it (`tenants`). A copy is listed as itself only when a project used it, or with `copies`;
         it then names its `definition` and `tenant`. With `tenant`, each definition also says what that tenant has of
@@ -794,15 +800,19 @@ class Catalog:
         require(kind is None or kind in KINDS, "kind", f"kind is one of: {', '.join(KINDS)}")
         require(isinstance(query, str) and len(query) <= 300, "query", "Search with at most 300 characters")
         tenant = of_tenants.named(self, tenant)
+        from . import search
         words = TOKEN.findall(query.lower())
-        said = {"words": " & ".join(w + ":*" for w in words), "kind": kind}
+        stemmed = search.stems(self.db, words)
         hits: LiteralString = ("SELECT e.key, e.kind, e.head_revision, ts_rank(e.search, q) AS rank FROM entries e, to_tsquery('simple', %(words)s) q "
                                "WHERE e.search @@ q AND (%(kind)s::text IS NULL OR e.kind = %(kind)s)" if words else
                                "SELECT e.key, e.kind, e.head_revision, 0::real AS rank FROM entries e WHERE (%(kind)s::text IS NULL OR e.kind = %(kind)s)")
-        if copies:
-            rows = self.db.execute(hits + " ORDER BY rank DESC, key LIMIT 2000", said).fetchall()
-        else:  # a hit on a copy counts for its definition: the copy's table, or its column of the same name
-            rows = self.db.execute(of_tenants.HIDDEN + ", hits AS (" + hits + """), placed AS (
+
+        def ranked(joined: str) -> list:
+            said = {"words": joined.join(search.part(w, stemmed) for w in words), "kind": kind}
+            if copies:
+                return self.db.execute(hits + " ORDER BY rank DESC, key LIMIT 2000", said).fetchall()
+            # a hit on a copy counts for its definition: the copy's table, or its column of the same name
+            return self.db.execute(of_tenants.HIDDEN + ", hits AS (" + hits + """), placed AS (
                 SELECT h.rank, CASE WHEN c.copy_key IS NULL OR c.copy_key IN (SELECT tbl FROM used) THEN h.key
                                     WHEN h.kind = 'table' THEN c.definition ELSE coalesce(d.key, h.key) END AS shown
                 FROM (SELECT h.*, CASE h.kind WHEN 'table' THEN h.key WHEN 'column' THEN (r.body ->> 'table') COLLATE "C" END AS tbl, r.body ->> 'name' AS name
@@ -810,18 +820,36 @@ class Catalog:
                 LEFT JOIN copies c ON c.copy_key = h.tbl
                 LEFT JOIN entries d ON h.kind = 'column' AND d.key = ('column:' || substr(c.definition, 7) || '.' || h.name) COLLATE "C")
                 SELECT shown AS key, max(rank) AS rank FROM placed GROUP BY shown ORDER BY max(rank) DESC, shown LIMIT 2000""", said).fetchall()
+
+        rows, corrected, some = ranked(" & "), {}, None
+        if words and not rows:  # a word in no entry is read as the nearest word that is in one
+            corrected = search.corrections(self.db, search.missing(self.db, words, stemmed))
+            if corrected:
+                typed, words = words, [corrected.get(w, w) for w in words]
+                stemmed = search.stems(self.db, words)
+                rows = ranked(" & ")
+                corrected = {w: corrected[w] for w in typed if w in corrected}
+        if len(words) > 1 and not rows and [w for w in words if w in stemmed]:  # nothing holds every word: what holds some, most first
+            words = [w for w in words if w in stemmed]  # a stop word (one with no stem), such as `and`, is too common to answer
+            rows = ranked(" | ")
+            some = search.matched(self.db, [r["key"] for r in rows], words, stemmed)
         if words:
             from .popularity import boost, counts  # a match on a much-read table (or a column of one) ranks a little higher
             tables = {r["key"]: (r["key"] if r["key"].startswith("table:") else
                                  "table:" + r["key"][7:].rsplit(".", 1)[0] if r["key"].startswith("column:") else None) for r in rows}
             used = counts(self, sorted({t for t in tables.values() if t}))
-            rows = sorted(rows, key=lambda r: (-r["rank"] * boost(used.get(tables[r["key"]], 0)), r["key"]))
+            # most words first when only some match; then an entry its words name ranks above one that only mentions them
+            rows = sorted(rows, key=lambda r: (-len((some or {}).get(r["key"], ())), -r["rank"] * boost(used.get(tables[r["key"]], 0))
+                                               * search.named(r["key"], words, stemmed), r["key"]))
         keys = [r["key"] for r in rows]
         if layer or not retired:
             keys = [s["key"] for s in self._summaries(keys) if (not layer or s.get("layer") == layer) and (retired or not s.get("retired"))]
         found = self._summaries(keys[:limit], users=True)
         traps = self._traps([s["key"] for s in found if s["kind"] in ("table", "column")], tenant)
         found = [{"traps": traps[s["key"]], **s} if traps.get(s["key"]) else s for s in found]  # a result with traps says them first
+        found = [{**s, **({"corrected": corrected} if corrected else {}), **({"matches_only": some.get(s["key"], [])} if some is not None else {})}
+                 for s in found]
+        found = search.document_matches(self.db, found, words, stemmed)
         from .measurements import annotate
         return annotate(self, of_tenants.annotate(self, found, tenant))
 
