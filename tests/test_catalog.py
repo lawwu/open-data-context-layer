@@ -93,6 +93,43 @@ def test_finding_data_by_words_kind_and_layer(catalog):
     assert len(catalog.find(limit=3)) == 3
 
 
+def test_a_word_finds_its_other_forms_and_an_entry_it_names_comes_first(catalog):
+    plan = [r["key"] for r in catalog.find("plan")]
+    assert [r["key"] for r in catalog.find("plans")] == plan  # the stem of plans is plan
+    assert plan[0] == f"column:{BRONZE}.plan"  # its whole name, above plan_tier and plan_code, which only begin with it
+    assert {f"column:{SILVER}.cancelled_on", f"column:{BRONZE}.cancelled_at"} <= {r["key"] for r in catalog.find("cancellations")}
+    assert catalog.find("accounts")[0]["key"] == f"table:{BRONZE}"
+    assert catalog.find("account features")[0]["key"] == f"table:{GOLD}"
+    assert not any("corrected" in r or "matches_only" in r for r in catalog.find("plans"))
+
+
+def test_a_misspelt_word_is_read_as_the_nearest_registered_one_and_says_so(catalog, capsys):
+    found = catalog.find("tenrue")
+    assert [r["key"] for r in found] == [f"column:{GOLD}.tenure_months"] and found[0]["corrected"] == {"tenrue": "tenure"}
+    assert catalog.find("acount tenure")[0]["corrected"] == {"acount": "account"}
+    assert catalog.find("zzzzzz") == [] and catalog.find("tnure") == []  # too far from any word: nothing is guessed
+    assert catalog.find("pla") != [] and "corrected" not in catalog.find("pla")[0]  # a word's beginning is not a typo
+
+
+def test_when_nothing_holds_every_word_what_holds_some_comes_first_and_says_which(catalog, database, capsys):
+    catalog.put("column", {"table": GOLD, "name": "plan_at_tenure", "description": "The plan an account had at its tenure date"})
+    found = catalog.find("tenure plan zebra")
+    assert found[0]["key"] == f"column:{GOLD}.plan_at_tenure" and found[0]["matches_only"] == ["tenure", "plan"]  # most words first
+    assert {tuple(r["matches_only"]) for r in found[1:]} == {("tenure",), ("plan",)}
+    assert catalog.find("zebra") == []  # one word that holds nothing has no fallback
+    assert catalog.find("zebra and the") == []  # nor do stop words: nearly everything holds them
+    assert main(["--database-url", database, "find", "plan", "zebra"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Nothing holds every word; these hold some of them.") and f"column:{BRONZE}.plan" in out and "(only plan)" in out
+    assert main(["--database-url", database, "find", "tenrue"]) == 0
+    assert capsys.readouterr().out.startswith("Nothing found for tenrue; searched for tenure.")
+
+
+def test_the_distance_between_words_counts_a_swap_as_one_edit():
+    from odcl.search import distance
+    assert [distance("acount", "account"), distance("tenrue", "tenure"), distance("plan", "plan"), distance("abc", "")] == [1, 1, 0, 3]
+
+
 def test_an_importer_adds_what_it_knows_without_erasing_what_another_said(catalog):
     """BigQuery knows a column's type; Dataform knows how it is computed. Each import keeps the other's fields."""
     bigquery = [("table", {"path": "p.d.t", "description": "Shift inputs", "system": "bigquery", "source": {"bigquery": {"location": "US"}}}),
