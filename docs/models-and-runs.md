@@ -12,12 +12,13 @@ uv run odcl handoff --invocation projects/P/locations/L/repositories/R/workflowI
 uv run odcl explain dataset my-project.frozen.shift_inputs_b042
 ```
 
-`handoff` reads the snapshot from BigQuery (it needs the `bigquery` extra) and refuses it unless the action succeeded, the snapshot copies the action's target, it was taken after the action ended, and synced history shows no other write to the target in between. It stores the snapshot as a dataset version, with each field pinned to the column definition the build used. Recording the same handoff again changes nothing; claiming the snapshot for another run is refused.
+`handoff` reads the snapshot from BigQuery (it needs the `bigquery` extra) and refuses it unless the action succeeded, the snapshot copies the action's target, it was taken after the action ended, and there is no known conflicting write. A write counts by its completion time, including a job that started before the build. The producer and its child jobs count as one producer. It stores the snapshot as a dataset version, with each field pinned to the column definition the build used. Recording the same handoff again changes nothing; claiming the snapshot for another run is refused.
 
 `explain dataset` answers from those pins, not from today's definitions:
 
 ```text
 workforce-demo.frozen.shift_inputs_b042@2026-09-02T02:00:00Z
+  snapshot verification  verified
   snapshot of   workforce-demo.features.shift_inputs
   produced by   projects/workforce-demo/.../workflowInvocations/build-042 / workforce-demo.features.shift_inputs  SUCCEEDED
   executed as   BigQuery job (workforce-demo, us-central1, job-042)  CREATE_TABLE_AS_SELECT
@@ -25,7 +26,11 @@ workforce-demo.frozen.shift_inputs_b042@2026-09-02T02:00:00Z
   hours_at_cutoff = worked_minutes_asof / 60  from workforce-demo.raw.shift_totals.worked_minutes_asof
 ```
 
-Anything it could not establish is listed under `missing`: a job not yet in synced history, a field traced only in part, history that does not reach the snapshot time, a definition compiled from a workspace rather than a git commit. This traces the definition of each field back to its raw columns; it does not keep the raw rows.
+Each read rechecks the handoff. Both dataset and model traces report `verified`, `incomplete` or `conflict`. A later sync that finds another writer preserves the original handoff and identifies the writer in `checks.written_by`. A clean check requires continuous coverage of the producer project from six hours before the action through the snapshot, since job listings use creation time. Gaps, unknown completion times and old cursors without window bounds cannot prove a clean check. Sync the relevant window again after upgrading. Other execution projects are visible only if their jobs are also synced.
+
+Direct parents remain in `derived_from`. Additional `upstream` edges follow their pinned revisions, including across staging tables. The trace flags partial upstream definitions.
+
+The `missing` list can include a job not yet in synced history, a field traced only in part, history that does not reach the snapshot time, a definition compiled from a workspace rather than a git commit. This traces the definition of each field back to its raw columns; it does not keep the raw rows.
 
 A Dataform action runs as a BigQuery script, and the statement that writes the table is a child job of it. The build's own statements count as the build, not as another write.
 
@@ -59,7 +64,7 @@ uv run odcl record dataset-files --pipeline-run JOB --task load-data --output ou
 - **Row filters.** The WHERE clause's columns are recorded as the version's row filters.
 - **Pinning.** Each source column is pinned to the revision the catalog recorded before the job ran when there is one. Otherwise it is pinned as it is now, and the trace says the definition may differ.
 - **Whether the files are the job's own output.** The job's file and row counts are compared with the Parquet objects recorded and the row counts in their footers. Other objects in the folder, such as a `metadata.json` sidecar, are pinned with the file set but not counted, and the trace names them. Different row counts are refused. Different file counts with equal rows (a task that compacted the files afterwards) are bound, and the trace says the files were rewritten after the export.
-- **What is kept.** The job's SQL is kept as its digest and its shape, or only its digest with `--sql none`. Binding the same job again changes nothing, and a file set is bound once. One recorded without a binding can be bound by recording it again with `--export-job`.
+- **What is kept.** By default, query templates, row filters and field expressions replace literals with placeholders. Expressions that cannot be safely converted are omitted. With `--sql none`, only the query digest and lineage evidence are kept. This setting also omits field expression and filter text. Binding the same job again changes nothing, and a file set is bound once. One recorded without a binding can be bound by recording it again with `--export-job`.
 
 A bound file set proves which query produced its rows and each column's expression. It does not prove the source table's definition at the moment the job ran, unless the catalog recorded it before then, or what any later step did to the files. A model trained on it traces from each field to its source columns and on down the catalog's lineage, and its project's `uses` link points at those columns.
 
@@ -78,19 +83,19 @@ uv run odcl explain model staffing-forecast --version v17
 The manifest is the trainer's claim, so the import checks it before writing anything, with free reads (`pipelineJobs.get` and Cloud Storage object reads):
 
 - The pipeline run has the named task and the task succeeded.
-- The artifact is still the object generation the manifest names, and its bytes hash to the manifest's SHA-256 (artifacts over 512 MB are checked by generation only).
+- The importer checks any supplied object generation and hashes artifacts up to 512 MiB. Larger artifacts require a nonempty matching generation. The trace reports `artifact.verified_by` as `sha256` or `generation`. Older builds lacking that record show an unknown method.
 - The dataset version is recorded (by `odcl handoff`, or `odcl record dataset-files` for files), and each field is a column of it. A missing one is named, and nothing is written until it is there.
 - For a file set, every object still has the generation recorded. An object replaced or deleted since is named, and nothing is written.
 - Importing the same manifest again changes nothing. A different manifest for a version already recorded is refused: a model version is written once.
 
-The model's project is registered at its first version if it is not already. If the version is the project's most recently trained one, its project's `uses` links then point at the columns it was trained on, pinned to the definitions it used and noted with each field's role (`feature in v17`). Links a person recorded with `odcl use` are kept. A version imported late, after a newer one, does not move them back. Replaying the manifest of a version recorded by an earlier release fills its links in.
+The model's project is registered at its first version if it is not already. If the version is the project's most recently trained one, its project's `uses` links then point at the columns it was trained on, pinned to the definitions it used and noted with each field's role (`feature in v17`). The project badge and dependencies use the same training completion order. Known times sort ahead of unknown times, and the higher build ID breaks ties. Recently recorded lists use import order and show both timestamps. Links a person recorded with `odcl use` are kept, including on the same input. A version imported late, after a newer one, does not move them back. Replaying the manifest of a version recorded by an earlier release fills its links in.
 
 `explain model` follows the pins all the way down:
 
 ```text
 staffing-forecast / v17
   produced by   projects/workforce-demo/locations/us-central1/pipelineJobs/train-042 / task train
-  artifact      gs://demo-models/staffing/v17/model.bin#1788318000000000  sha256 0402ca8883ee…
+  artifact      gs://demo-models/staffing/v17/model.bin#1788318000000000  sha256 0402ca8883ee…  verification sha256
   read          workforce-demo.frozen.shift_inputs_b042@2026-09-02T02:00:00Z, snapshot of workforce-demo.features.shift_inputs
   feature  hours_at_cutoff = worked_minutes_asof / 60
            built by projects/workforce-demo/.../workflowInvocations/build-042
@@ -98,7 +103,7 @@ staffing-forecast / v17
            from workforce-demo.raw.shift_totals.worked_minutes_asof
 ```
 
-Redefining the feature and training a later version leaves this answer unchanged. A model trained on a file set traces to the files (how many objects, generations pinned), the task that wrote them and the table they were exported from, and stops there. Its project's `uses` link points at that table. `odcl` reads Google with your Application Default Credentials, which bill each request to their quota project. If that project has no billing, Google refuses with a billing error; set `GOOGLE_CLOUD_QUOTA_PROJECT` to one that does.
+Redefining the feature and training a later version leaves this answer unchanged. A model trained on a file set traces to the files (how many objects, generations pinned), the task that wrote them and the table they were exported from. A bound export can also trace each field through the pinned source columns. Its project's `uses` link points at that table. `odcl` reads Google with your Application Default Credentials, which bill each request to their quota project. If that project has no billing, Google refuses with a billing error; set `GOOGLE_CLOUD_QUOTA_PROJECT` to one that does.
 
 ### Finding runs and drafting their manifests
 

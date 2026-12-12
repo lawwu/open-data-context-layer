@@ -26,7 +26,7 @@ except ImportError as e:  # pragma: no cover - depends on the installation
 SOURCE = "bigquery.jobs"
 EVERYWHERE = "*"  # jobs.list answers for every location of a project at once
 BACKFILL = timedelta(days=7)
-OVERLAP = timedelta(hours=6)  # the longest a query job may run, so one started before the last window ended is read again
+OVERLAP = runs.BIGQUERY_OVERLAP
 HISTORY = timedelta(days=180)  # how long BigQuery keeps jobs
 MONITORING_LABELS = ("sounding_action", "odcl_action")  # jobs a metadata collector ran are not use of the data
 DECORATOR = re.compile(r"[@$].*$")  # table@1788314400000 reads the table as of a time; table$20260901 names one partition
@@ -154,8 +154,7 @@ def sync_jobs(catalog: Catalog, project: str, *, client, since: datetime | None 
     window is recorded as finished only after its last page, so an interrupted read is simply read again.
 
     With `since`, exactly the window from `since` to `until` is read, such as the minutes a pipeline task ran. Its
-    jobs are kept like any others, but the window is not recorded as finished: it says nothing about the time
-    before it, so the next regular sync still starts where the last one ended.
+    jobs and coverage are kept, but the incremental cursor stays where the last regular sync ended.
 
     `sql` is "templates" (keep each query's shape, without literals) or "none" (do not ask BigQuery for SQL)."""
     catalog.allow("importer")
@@ -192,6 +191,10 @@ def sync_jobs(catalog: Catalog, project: str, *, client, since: datetime | None 
             unreachable.update(page["unreachable"])
     from .popularity import refresh
     refresh(catalog, since)  # the reads of each day this window touched, counted again for lists and search
+    if not unreachable:
+        db.execute("""INSERT INTO job_history_coverage VALUES (%s, tstzmultirange(tstzrange(%s, %s, '[)')))
+                      ON CONFLICT (execution_project) DO UPDATE SET windows = job_history_coverage.windows + excluded.windows""",
+                   (project, since, until))
     if not unreachable and not explicit:  # a location Google could not reach was not read, so the window is not finished
         db.execute("INSERT INTO sync_cursors (source, execution_project, location, completed_until) VALUES (%s, %s, %s, %s) "
                    "ON CONFLICT (source, execution_project, location) DO UPDATE SET "

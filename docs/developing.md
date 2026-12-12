@@ -11,6 +11,13 @@ createdb odcl_test
 ODCL_TEST_DATABASE_URL=postgresql://localhost/odcl_test uv run pytest -q
 ```
 
+For the optional browser suite, use the same disposable database and a local Chrome installation. The suite runs headless against a temporary HTTP server. It checks rapid navigation, section retries, project comparisons, paging, account actions, trace conflicts and narrow screens.
+
+```sh
+ODCL_TEST_DATABASE_URL=postgresql://localhost/odcl_test ODCL_TEST_BROWSER=chrome \
+  uv run --all-extras --with playwright python -m pytest -q tests/browser.py
+```
+
 Without `ODCL_TEST_DATABASE_URL` the database tests are skipped locally and fail in CI. Schema changes go in a new numbered file in `src/odcl/migrations/`.
 
 **Adding a field.** What an entry can say is one table, `FIELDS` in [`src/odcl/fields.py`](../src/odcl/fields.py): each field's name, the kinds of entry it belongs to, how it is checked and stored (in the revision's body, or as links of a relation), and whether it is said `beside` what importers say, so that an import which says the whole entry keeps it. `Catalog.put` reads the table, so a new field is one entry there, and `tests/test_fields.py` checks every field of every kind is kept and cleared as the table says. The order of the fields with links is the order of an entry's links, and part of what a revision says: add new ones after the existing ones.

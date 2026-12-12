@@ -46,7 +46,7 @@ def test_the_overview_a_project_and_the_project_list_all_read_it(catalog):
     assert overview["changed_since_used"] == [{"project": "project:board", "key": "table:core.sales.daily_totals", "severity": "breaking"},
                                               {"project": "project:forecast", "key": "column:core.sales.daily_totals.amount", "severity": "breaking"}]
     assert overview["failing_and_used"] == [{"project": "project:board", "key": "table:core.sales.daily_totals",
-                                             "failing": "column:core.sales.daily_totals.region", "test": "known_region"}]
+                                             "failing": "column:core.sales.daily_totals.region", "test": "known_region", "status": "error"}]
     assert [(u["key"].split(".")[-1], u["changed_since"], u["severity"]) for u in catalog.get("forecast")["uses"]] == [
         ("amount", True, "breaking"), ("day", False, None)]
     # the project list counts a used table whose column changed, as the overview lists it

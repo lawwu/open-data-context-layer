@@ -77,7 +77,8 @@ def test_the_model_trace_is_the_same_over_http(database, serve):
     api = serve() + "/v1"
     assert get(f"{api}/models/staffing-forecast/versions/v17/trace") == EXPECTED
     assert get(f"{api}/models") == [{"model": "staffing-forecast", "version": "v17", "dataset_version": EXPECTED["read"]["dataset_version"],
-                                     "artifact": EXPECTED["artifact"]["uri"], "recorded_by": "ana", "recorded_at": get(f"{api}/models")[0]["recorded_at"]}]
+                                     "artifact": EXPECTED["artifact"]["uri"], "trained_at": "2026-09-02T03:01:00+00:00",
+                                     "recorded_by": "ana", "recorded_at": get(f"{api}/models")[0]["recorded_at"]}]
     assert get(f"{api}/models?project=staffing-forecast") == get(f"{api}/models") and get(f"{api}/models?project=other") == []
     trace = get(f"{api}/datasets/{quote(SNAPSHOT, safe='')}/trace")
     assert trace["produced_by"]["dataform_invocation"] == EXPECTED["inputs"][0]["produced_by"]["dataform_invocation"]

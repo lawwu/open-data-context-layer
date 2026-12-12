@@ -4,7 +4,7 @@ Every read delegates to the `Catalog` operation of the same name, so the API ans
 MCP tools answer. It runs on the standard library's threaded HTTP server, with one database connection per request.
 
     GET  /v1/overview
-    GET  /v1/search?q=&kind=&layer=&limit=&retired=&tenant=&copies=    a definition stands for its copies
+    GET  /v1/search?q=&kind=&layer=&limit=&retired=&tenant=&copies=&offset=    a definition stands for its copies
     GET  /v1/entries/{key}?tenant=               one entry in full; a definition read for one tenant with tenant=
     GET  /v1/entries/{key}/diff?since=&until=    what changed, each change labelled cosmetic, additive, semantic or breaking
     GET  /v1/entries/{key}/graph?direction=&depth=&projects=&level=   lineage as nodes and every edge, for the explorer
@@ -19,8 +19,8 @@ MCP tools answer. It runs on the standard library's threaded HTTP server, with o
     GET  /v1/entries/{key}/lineage?direction=    up, down or both
     GET  /v1/entries/{key}/used-by
     GET  /v1/entries/{key}/documents             the documents that describe it
-    GET  /v1/entries/{key}/tenants?tenant=&limit= a definition's tenants: coverage, what differs rolled up, schema differences, rows
-    GET  /v1/tables?layer=&system=&retired=&copies=  every table, with its columns and users counted (retired ones with retired=1)
+    GET  /v1/entries/{key}/tenants?tenant=&limit=&offset= a definition's tenants: coverage, what differs rolled up, schema differences, rows
+    GET  /v1/tables?layer=&system=&retired=&copies=&sort=&limit=&offset=  every table, with its columns and users counted (retired ones with retired=1)
     GET  /v1/tables/page?layer=&system=&sort=&limit=&offset=   one page of them: {tables, total, layers, systems}
     GET  /v1/privacy?pii_only=&table=             every column's personal-data flag, scrubbing, data category and retention
     GET  /v1/projects                            every project, with its uses and latest model version
@@ -29,7 +29,7 @@ MCP tools answer. It runs on the standard library's threaded HTTP server, with o
     GET  /v1/datasets/{reference}/trace
     GET  /v1/models?project=
     GET  /v1/models/{name}/versions/{version}/trace
-    GET  /v1/runs?system=&limit=
+    GET  /v1/runs?system=&limit=&offset=
     POST /api/v1/lineage                         an OpenLineage event (the path OpenLineage's HTTP transport uses)
 
 Who is asking, and what they may do (see `odcl.users`):
@@ -95,6 +95,9 @@ def _given(op, method: str, path: dict, query: dict, body) -> dict:
     require(not unknown, "body", f"Unknown field{'s' if len(unknown) > 1 else ''} {', '.join(unknown)}; send {', '.join(fields)}")
     missing = [f for f, p in fields.items() if p.required and body.get(f) in (None, "", [])]
     require(not missing, "body", f"Send {', '.join(missing)}")
+    for field, param in fields.items():
+        if param.kind == "bool" and field in body:
+            require(body[field] is not None, field, f"{field} must be true or false")
     return given | {p.name: body[f] for f, p in fields.items() if f in body}
 
 

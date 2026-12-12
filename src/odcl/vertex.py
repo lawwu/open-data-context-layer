@@ -191,6 +191,9 @@ def import_build(catalog: Catalog, manifest: dict, *, client) -> dict:
         digest = hashlib.sha256(client.read(artifact["uri"], str(stored.get("generation")))).hexdigest()
         require(digest == artifact["sha256"], "artifact_digest", f"{artifact['uri']} hashes to {digest}, not the manifest's {artifact['sha256']}")
         verified = "sha256"
+    else:
+        require(str(artifact.get("generation") or "").strip() and stored.get("generation") is not None,
+                "artifact_generation", "An artifact above the hash limit needs a matching generation in the manifest")
 
     # what it read, as the catalog recorded it
     db = catalog.db
@@ -229,10 +232,10 @@ def import_build(catalog: Catalog, manifest: dict, *, client) -> dict:
         producer = record_task(db, job, task, manifest["pipeline_run"], manifest["task"])
         build = next(db.execute("""
             INSERT INTO model_builds (project_key, version, producing_execution, dataset_version_id, artifact_uri, artifact_generation, artifact_sha256,
-                                      training_commit, prediction_cutoff, manifest, manifest_sha256, recorded_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                                      training_commit, prediction_cutoff, manifest, manifest_sha256, recorded_by, artifact_verified)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
             (project, version, producer, data["id"], artifact["uri"], str(stored.get("generation")), artifact["sha256"], manifest.get("training_commit"),
-             _time(manifest.get("prediction_cutoff")), Jsonb(manifest), said, catalog.actor)))["id"]
+             _time(manifest.get("prediction_cutoff")), Jsonb(manifest), said, catalog.actor, verified)))["id"]
         with db.cursor() as cursor:
             cursor.executemany("INSERT INTO build_inputs (build_id, role, field, position, dataset_version_id, field_path) VALUES (%s, %s, %s, %s, %s, %s)",
                                [(build, i["role"], i["field"], i.get("position"), data["id"], i["field"].lower()) for i in manifest["inputs"]])
@@ -327,13 +330,10 @@ def _record_use(catalog: Catalog, build: int) -> None:
     """If `build` is its project's most recently trained version, point the project's `uses` at the columns it
     was trained on, pinned to the definitions that version used, so `used_by` and changed-since reach the model."""
     db = catalog.db
-    row = db.execute("""SELECT b.project_key, b.version, t.ended_at FROM model_builds b JOIN executions t ON t.id = b.producing_execution
-                        WHERE b.id = %s""", (build,)).fetchone()
+    row = db.execute("SELECT project_key, version FROM model_builds WHERE id = %s", (build,)).fetchone()
     assert row is not None  # build was recorded in this transaction
-    later = db.execute("""SELECT 1 FROM model_builds b JOIN executions t ON t.id = b.producing_execution
-                          WHERE b.project_key = %s AND b.id <> %s AND t.ended_at > %s""", (row["project_key"], build, row["ended_at"])).fetchone() \
-        if row["ended_at"] else None
-    if later:
+    catalog._lock(row["project_key"])
+    if not db.execute("SELECT 1 FROM latest_model_builds WHERE project_key = %s AND id = %s", (row["project_key"], build)).fetchone():
         return
     pinned = db.execute("""SELECT i.role, c.column_key, c.column_revision FROM build_inputs i
                            JOIN version_columns c ON (c.dataset_version_id, c.field_path) = (i.dataset_version_id, i.field_path)
@@ -344,11 +344,11 @@ def _record_use(catalog: Catalog, build: int) -> None:
         SELECT i.role, s.source_key, s.source_revision FROM build_inputs i
         JOIN version_column_sources s ON (s.dataset_version_id, s.field_path) = (i.dataset_version_id, i.field_path)
         WHERE i.build_id = %s ORDER BY s.source_key, i.role""", (build,))]
-    files = db.execute("""SELECT d.table_key, d.table_revision FROM model_builds b JOIN dataset_versions d ON d.id = b.dataset_version_id
+    files = db.execute("""SELECT d.table_key, d.table_revision, d.verification FROM model_builds b JOIN dataset_versions d ON d.id = b.dataset_version_id
                           WHERE b.id = %s AND d.kind = 'gcs_files' AND d.table_key IS NOT NULL""", (build,)).fetchone()
     if files:  # a file set's fields pin no column; the table it was exported from is what the model depends on
         uses.append((files["table_key"], files["table_revision"], f"read as files in {row['version']}"))
-    catalog._use_from_model(row["project_key"], uses)
+    catalog._use_from_model(row["project_key"], uses, files["verification"].get("table_state") if files else None)
 
 
 def _file_input(i: dict, column: dict, bound: bool) -> dict:
@@ -356,6 +356,8 @@ def _file_input(i: dict, column: dict, bound: bool) -> dict:
     expression and source columns the job's SELECT gives it."""
     out = {"field": i["field"], "role": i["role"], "position": i["position"], "dtype": column.get("dtype"), "lineage": column.get("lineage", "not_claimed")}
     if bound and "derived_from" in column:
+        if column.get("upstream"):
+            out["upstream"] = column["upstream"]
         out |= {"expression": column.get("expression"), "derived_from": [d["column"] for d in column["derived_from"]]}
     return out
 
@@ -367,14 +369,13 @@ def _quality_at(catalog: Catalog, row: dict, inputs: list[dict] | None = None) -
         inputs = []
     keys = set()
     for i in inputs:
-        for c in [i.get("column"), *(i.get("derived_from") or [])]:
+        for c in [i.get("column"), *(i.get("derived_from") or []), *(edge["key"] for edge in i.get("upstream", []))]:
             c = c.get("column") if isinstance(c, dict) else c
             if not isinstance(c, str) or not c:
                 continue
             c = c if c.startswith("column:") else f"column:{c}"  # traces name columns by path
-            head = catalog.history.entry(c)
-            if head:
-                keys |= {c, head["body"]["table"]}
+            keys.add(c)
+    keys.update(r["body"]["table"] for r in catalog.history.entries(keys).values())
     at = row.get("trained_at") or row["recorded_at"]
     return [r for r in latest(catalog, sorted(keys), at) if r["status"] in BAD] if keys else []
 
@@ -395,7 +396,9 @@ def explain_model(catalog: Catalog, name: str, version: str) -> dict:
     manifest = row["manifest"]
     produced = {"pipeline_run": row["task"]["pipeline_run"], "task": row["task"]["task"], "execution": row["execution"],
                 "training_commit": row["training_commit"], "prediction_cutoff": manifest.get("prediction_cutoff")}
-    artifact = {"uri": row["artifact_uri"], "generation": row["artifact_generation"], "sha256": row["artifact_sha256"]}
+    artifact = {"verified_by": row["artifact_verified"], "uri": row["artifact_uri"], "generation": row["artifact_generation"], "sha256": row["artifact_sha256"]}
+    if not row["artifact_verified"]:
+        data["missing"].append("the artifact verification method was not recorded")
     if data.get("kind") == "gcs_files":
         out = {
             "model": manifest["model"], "version": row["version"], "produced_by": produced, "artifact": artifact,
@@ -418,10 +421,12 @@ def explain_model(catalog: Catalog, name: str, version: str) -> dict:
             "produced_by": {k: data["produced_by"][k] for k in ("dataform_invocation", "target", "state")},
             "executed_as": {k: data["executed_as"][k] for k in ("project", "location", "job_id", "statement_type", "state")} if data["executed_as"] else None,
             "defined_in": data["defined_in"], "expression": column.get("expression"),
+            **({"upstream": column["upstream"]} if column.get("upstream") else {}),
             "derived_from": [d["column"] for d in column.get("derived_from", [])], "lineage": column.get("lineage", "unresolved")})
     return {
         "model": manifest["model"], "version": row["version"], "produced_by": produced, "artifact": artifact,
-        "read": {"dataset_version": data["reference"], "snapshot": data["snapshot"], "snapshot_of": data["snapshot_of"], "snapshot_time": data["snapshot_time"]},
+        "read": {"dataset_version": data["reference"], "snapshot": data["snapshot"], "snapshot_of": data["snapshot_of"], "snapshot_time": data["snapshot_time"],
+                 "verification": data["verification"], "checks": data["checks"]},
         "inputs": inputs,
         "relied_on": relied_on(catalog, row["id"]),
         "missing": data["missing"],

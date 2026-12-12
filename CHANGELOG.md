@@ -7,6 +7,14 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+Run `odcl migrate` after upgrading. Migration 0021 uses PostgreSQL multiranges (PostgreSQL 14 or newer).
+
+- **Upgrade effects.** The migration clears old bound export expressions that could retain literals and all field expressions for digest-only captures. Source revision pins remain. Unknown historical artifact verification methods and pre-registration quality results are labelled unknown. Existing sync cursors keep their place, but a fresh history sync covering the build window is needed to establish snapshot verification.
+- Snapshot and model traces report conflicting writers, missing evidence, actual artifact checks and pinned upstream paths. SQL imports order in-file dependencies from parsed queries and declarations.
+- Project impact now respects column-only acknowledgements, delayed model imports, manual and model uses of the same entry, training order and inherited quality failures. The same comparison powers reverse reads, overview warnings and alerts.
+- Alert workers coordinate deliveries per subscription. Invalid preview flags are refused. Webhook retries carry an idempotency key.
+- Measurement and tenant backfills preserve newer observations. Search applies filters before paging. Table graphs fold columns before limiting displayed nodes.
+- Browsing adds server-side pagination, cancellable page reads, per-section retries, project-specific comparisons, accessible scroll regions and mobile navigation. Account actions and palette previews handle cancellation, errors and optional data.
 - Search finds more of what was meant ([How `find` matches](docs/commands.md#how-find-matches)):
   - A word also matches by its English stem: `plans` finds `plan`, `cancellations` finds `cancelled`.
   - An entry the words name ranks above one that only mentions them: `accounts` puts the table named `accounts`

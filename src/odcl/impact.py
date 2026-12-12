@@ -14,53 +14,51 @@ revision, or the newest failing result), so something sent once about a state is
 """
 from __future__ import annotations
 
-from .changes import diff
-from .store import Catalog, CatalogError
+from . import quality
+from .changes import diff, worst
+from .store import Catalog
 
 KINDS = ("changed", "retired", "failing")
 
 
-def impact(catalog: Catalog, project: str | None = None, revision: str | None = None, kinds=KINDS) -> list[dict]:
-    """Every exposure of every project, or of one. With `revision`, of what that older revision of the project had
-    pinned, compared with the data as it is now."""
-    db, history = catalog.db, catalog.history
-    project = catalog.resolve(project, ("project",)) if project else None
-    if revision:
-        uses = db.execute("""SELECT sr.entry_key AS project, l.target_key AS key, l.target_revision FROM revision_links l
-                             JOIN revisions sr ON sr.id = l.source_revision WHERE l.source_revision = %s AND l.relation = 'uses'
-                             ORDER BY l.target_key""", (revision,)).fetchall()
-    else:
-        uses = db.execute("""SELECT source_key AS project, target_key AS key, target_revision FROM current_links
-                             WHERE relation = 'uses' AND (%s::text IS NULL OR source_key = %s) ORDER BY source_key, target_key""", (project, project)).fetchall()
-    heads = history.entries({u["key"] for u in uses} | {u["project"] for u in uses})
+def impact(catalog: Catalog, project: str | None = None, revision: str | None = None, kinds=KINDS, *, uses=None) -> list[dict]:
+    """Compare the recorded pins with current evidence. Reverse reads can pass a subset of History.uses()."""
+    history = catalog.history
+    if uses is None:
+        project = catalog.resolve(project, ("project",)) if project else None
+        uses = history.uses(project, revision)
+    if not uses:
+        return []
+    keys = {u["key"] for u in uses}
+    heads = history.entries(keys)
+    states = history.states(keys)
+    tests = quality.by_entry(catalog, keys) if "failing" in kinds else {}
+    legacy = history.legacy_states(uses) if "changed" in kinds else {}
+    comparisons: dict[tuple[str, str], dict] = {}
     out = []
     for u in uses:
-        head, owner = heads[u["key"]], heads[u["project"]]["body"].get("owner")
-        base = {"project": u["project"], "owner": owner, "key": u["key"]}
+        key = u["key"]
+        base = {k: u[k] for k in ("project", "owner", "key", "purpose")}
+        head, state = heads[key], states[key]
         if head["body"].get("retired"):
             if "retired" in kinds:
-                out.append({**base, "kind": "retired", "severity": "breaking", "changes": [], "state": history.newest_touching(u["key"])})
-        elif "changed" in kinds and (u["target_revision"] != head["id"] or head["body"]["kind"] == "table"):  # a table changes when its columns do
-            try:  # from when the use was recorded: a table's columns may have been registered after its own revision
-                found = diff(catalog, u["key"], since=history.link_started(u["project"], "uses", u["key"], u["target_revision"]) or u["target_revision"])
-            except CatalogError:
-                found = {"severity": None, "changes": []}
-            if found["severity"] or u["target_revision"] != head["id"]:
-                out.append({**base, "kind": "changed", "severity": found["severity"], "changes": found["changes"], "state": history.newest_touching(u["key"])})
-    if "failing" in kinds and uses:
-        failing: dict[tuple[str, str], list[dict]] = {}
-        for r in db.execute("""
-                WITH newest AS (SELECT DISTINCT ON (entry_key, source, test) id, entry_key, source, test, status, failures, observed_at FROM quality_results
-                                ORDER BY entry_key, source, test, observed_at DESC, id DESC),
-                     bad AS (SELECT n.*, r.body ->> 'table' AS tbl FROM newest n JOIN entries e ON e.key = n.entry_key
-                             JOIN revisions r ON r.id = e.head_revision WHERE n.status IN ('fail', 'error'))
-                SELECT b.* FROM bad b WHERE b.entry_key = ANY(%s) OR b.tbl = ANY(%s) ORDER BY b.entry_key, b.test, b.source""",
-                            ([u["key"] for u in uses], [u["key"] for u in uses])):
-            for u in uses:
-                if u["key"] in (r["entry_key"], r["tbl"]):
-                    failing.setdefault((u["project"], u["key"]), []).append(
-                        {"id": r["id"], "entry": r["entry_key"], "test": r["test"], "status": r["status"], "failures": r["failures"], "source": r["source"]})
-        for (who, key), tests in sorted(failing.items()):
-            out.append({"project": who, "owner": heads[who]["body"].get("owner"), "key": key, "kind": "failing", "severity": "breaking", "changes": [],
-                        "failing": [{k: v for k, v in t.items() if k != "id"} for t in tests], "state": f"quality:{max(t['id'] for t in tests)}"})
+                out.append({**base, "kind": "retired", "severity": "breaking", "changes": [], "state": state})
+        elif "changed" in kinds:
+            changes = []
+            for pin in u["pins"]:
+                since = pin.get("state") or legacy.get((u["project"], key, pin["revision"]), pin["revision"])
+                if since == state:
+                    continue
+                if (key, since) not in comparisons:
+                    comparisons[key, since] = diff(catalog, key, since=since)
+                for change in comparisons[key, since]["changes"]:
+                    if change not in changes:
+                        changes.append(change)
+            if changes or any(pin["revision"] != head["id"] for pin in u["pins"]):
+                out.append({**base, "kind": "changed", "severity": worst(c["severity"] for c in changes), "changes": changes, "state": state})
+        failed = [r for r in tests.get(key, []) if r["status"] in quality.BAD]
+        if failed:
+            out.append({**base, "kind": "failing", "severity": "breaking", "changes": [],
+                        "failing": [{k: r[k] for k in ("entry", "test", "status", "failures", "source")} for r in failed],
+                        "state": f"quality:{max(r['id'] for r in failed)}"})
     return sorted(out, key=lambda i: (i["project"], i["key"], KINDS.index(i["kind"])))

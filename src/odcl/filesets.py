@@ -148,6 +148,7 @@ def record(catalog: Catalog, *, client, pipeline_run: str | None = None, task: s
             VALUES (%s, 'gcs_files', %s, %s, %s, %s, %s, %s) RETURNING id""",
             (reference, roots[0], table, revision, producer,
              Jsonb({"objects": len(found), "schema": said, "producer_unknown": producer is None, "exported_from": table,
+                    "table_state": catalog.history.newest_touching(table) if table else None,
                     "table_may_have_changed": table is not None, "roots": roots, **({"created_by": created_by} if created_by else {}),
                     **({"output": output, "artifact": artifacts[0].get("name")} if pipeline_run else {})}),
              catalog.actor)))["id"]
@@ -172,9 +173,10 @@ def explain(catalog: Catalog, version: dict) -> dict:
     task = db.execute("SELECT * FROM executions WHERE id = %s", (version["producer_execution"],)).fetchone() if version["producer_execution"] else None
     exported = None
     if version["table_key"]:
-        head = catalog.history.head(version["table_key"])
+        state = version["verification"].get("table_state")
+        head = catalog.history.newest_touching(version["table_key"]) if state else catalog.history.head(version["table_key"])
         exported = {"table": version["table_key"].removeprefix("table:"), "revision": version["table_revision"],
-                    "changed_since": bool(head and head != version["table_revision"])}
+                    "changed_since": bool(head and head != (state or version["table_revision"]))}
     said = version["verification"].get("schema", "read")
     from .exports import name
     jobs = db.execute("SELECT * FROM dataset_version_exports WHERE dataset_version_id = %s ORDER BY created_at, job_id", (version["id"],)).fetchall()
@@ -191,7 +193,9 @@ def explain(catalog: Catalog, version: dict) -> dict:
         columns.append(column)
     filters = [r["source_key"].removeprefix("column:") for r in
                db.execute("SELECT source_key FROM version_row_filters WHERE dataset_version_id = %s ORDER BY source_key", (version["id"],))]
+    from .builds import expand_inputs
     missing = []
+    expand_inputs(catalog, columns, missing)
     created_by = version["verification"].get("created_by")
     if task is None and created_by:
         missing.append(f"what wrote these files is as {version['recorded_by']} said ({created_by['kind']} "

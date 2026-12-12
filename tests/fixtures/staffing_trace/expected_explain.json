@@ -9,11 +9,14 @@
     "prediction_cutoff": "2026-09-01T00:00:00Z"
   },
   "artifact": {
+    "verified_by": "sha256",
     "uri": "gs://demo-models/staffing/v17/model.bin",
     "generation": "1788318000000000",
     "sha256": "0402ca8883ee82eb2a43dc830b135d7bab998ee92e23f99548af0c878b92c10f"
   },
   "read": {
+    "verification": "verified",
+    "checks": {"snapshot_copies_target": true, "snapshot_after_build": true, "written_again_before_snapshot": false},
     "dataset_version": "workforce-demo.frozen.shift_inputs_b042@2026-09-02T02:00:00Z",
     "snapshot": "workforce-demo.frozen.shift_inputs_b042",
     "snapshot_of": "workforce-demo.features.shift_inputs",
