@@ -386,10 +386,15 @@ def _measurements_text(result, params):
 
 
 def _find_text(result, params):
-    return [f"{r['key']}" + (f"  [{r['layer']}]" if r.get("layer") else "") + (f"  used by {r['used_by']}" if r.get("used_by") else "")
-            + _stands(r) + ("  (retired)" if r.get("retired") else "") + (f"  {_measured(r['measured'])}" if r.get("measured") else "")
-            + "".join(f"\n    ! {_trap(t, r['key'])}" for t in r.get("traps") or [])
-            + (f"\n    {r['description']}" if r["description"] else "") for r in result] or ["Nothing found."]
+    corrected = result[0].get("corrected") if result else None
+    head = ["Nothing found for " + ", ".join(corrected) + "; searched for " + ", ".join(corrected.values()) + "."] if corrected else []
+    head += ["Nothing holds every word; these hold some of them."] if result and "matches_only" in result[0] else []
+    return head + [f"{r['key']}" + (f"  [{r['layer']}]" if r.get("layer") else "") + (f"  used by {r['used_by']}" if r.get("used_by") else "")
+                   + _stands(r) + ("  (retired)" if r.get("retired") else "") + (f"  {_measured(r['measured'])}" if r.get("measured") else "")
+                   + (f"  (only {', '.join(r['matches_only'])})" if r.get("matches_only") else "")
+                   + "".join(f"\n    ! {_trap(t, r['key'])}" for t in r.get("traps") or [])
+                   + (f"\n    {r['description']}" if r["description"] else "")
+                   + (f"\n    #{r['match']['section'] or ''} {r['match']['excerpt']}" if r.get("match") else "") for r in result] or ["Nothing found."]
 
 
 def _lineage_text(result, params):
@@ -755,7 +760,11 @@ def _ops() -> list[Operation]:
                            "`traps`: ways it looks right and is not, such as a table that sounds like the one you want and holds something else. "
                            "Read them before choosing it. A table deployed once per tenant is returned once, as its definition, with how many "
                            "tenants have it (`tenants`); a copy is listed only when a project used it, and names its `definition` and `tenant`. "
-                           "Use tenants_for or get_entry with `tenant` for one tenant. Start here to find the right data."),
+                           "Use tenants_for or get_entry with `tenant` for one tenant. A word matches the start of a word or of its stem, "
+                           "so `plans` finds `plan`. If no entry holds every word, a misspelt word is read as the nearest registered one "
+                           "and each result says so in `corrected`; if still none holds every word, the results hold some of them and "
+                           "say which in `matches_only`. A document result says where the words are in it in `match`: the section's "
+                           "anchor and heading and an excerpt with the words in **bold**. Start here to find the right data."),
         Operation("show", "one entry in full", lambda c, key, tenant=None: c.get(key, tenant), (KEY, TENANT), cli="show", http="GET /v1/entries/{key}", mcp="get_entry",
                   mcp_help="One table, column or project in full: its description and definition, what it is built from, what is built from "
                            "it, which projects use it, the code that defines it, and its history. A table says what was last measured of it in "

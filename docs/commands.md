@@ -62,6 +62,17 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl mcp [--allow-writes] [--server URL]` | Serve all of this to an assistant |
 | `odcl users list\|add\|set\|token\|tokens\|revoke\|whoami` | Who may read and write, and their API tokens |
 
+## How `find` matches
+
+Each word of a search matches the beginning of a word in an entry's name, description, definition, owner, tags or, for a document, its headings and text. It also matches by its English stem, so `plans` finds `plan` and `cancellations` finds `cancelled`. Every word must match. An entry whose name the words make up ranks first (`accounts` puts `table:churn.bronze.accounts` above its `account_id` columns), and a much-read table ranks a little higher.
+
+When no entry holds every word:
+
+- A word that is in no entry, of four letters or more, is read as the registered word nearest it: one letter off for a word of up to five letters, two for a longer one, sharing its first two letters. `odcl find tenrue` answers `Nothing found for tenrue; searched for tenure.`, and each result in `--json` and over the API says `"corrected": {"tenrue": "tenure"}`.
+- If that still finds nothing, the entries holding some of the words are answered, most words first. Each says which in `matches_only`, and the text output begins `Nothing holds every word; these hold some of them.`. Stop words such as `and` are left out of this.
+
+A document in the results says where the words are in it, in `match`: the `section` (its heading's anchor, or null for the text before the first heading), the `heading`, and an `excerpt` of that section with the matching words in `**bold**`.
+
 Add `--json` before the command for the full result. A bare path such as `churn.bronze.accounts` works wherever a key does, when only one entry has it.
 
 The database is one PostgreSQL database: `--database-url`, else `$ODCL_DATABASE_URL`. Run `odcl migrate` once on a new database and again after upgrading. With `$ODCL_TOKEN` set to an API token, the command signs in as that token's user, records changes under their name and checks their role (see [Users and sign-in](serving.md#users-and-sign-in)). Without one it is a direct connection, trusted because it holds the database's credentials, and changes are recorded under `--as`, else `$ODCL_USER`, else your login name.
