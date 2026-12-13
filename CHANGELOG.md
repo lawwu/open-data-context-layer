@@ -7,7 +7,11 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
-Run `odcl migrate` after upgrading. Migration 0021 uses PostgreSQL multiranges (PostgreSQL 14 or newer).
+## 0.8.0 (2026-12-12)
+
+**Before upgrading**, back up the catalog and check that you have PostgreSQL 14 or newer.
+Run `odcl migrate` after upgrading. The Docker image runs migrations on startup by default.
+Migration 0021 uses PostgreSQL multiranges and permanently clears some stored expressions.
 
 - **Upgrade effects.** The migration clears old bound export expressions that could retain literals and all field expressions for digest-only captures. Source revision pins remain. Unknown historical artifact verification methods and pre-registration quality results are labelled unknown. Existing sync cursors keep their place, but a fresh history sync covering the build window is needed to establish snapshot verification.
 - Snapshot and model traces report conflicting writers, missing evidence, actual artifact checks and pinned upstream paths. SQL imports order in-file dependencies from parsed queries and declarations.
@@ -26,7 +30,7 @@ Run `odcl migrate` after upgrading. Migration 0021 uses PostgreSQL multiranges (
     The web page shows the excerpt in place of the page's first paragraph.
   - Added: `corrected`, `matches_only` and `match` on results of `Catalog.find`, `GET /v1/search` and `find_data`.
     Changed: a search can answer more entries than before, since a word's stem matches too (`accounts` now also finds
-    `account_id`), and in a different order. No migration: the index is unchanged.
+    `account_id`), and in a different order. The search index needs no rebuild.
 
 ## 0.7.2 (2026-12-11)
 
