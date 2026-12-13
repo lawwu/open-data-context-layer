@@ -71,7 +71,9 @@ def test_a_table_as_sounding_describes_it_is_a_reading_and_a_coverage_row(catalo
     catalog.set_instances("core.sales.orders", ["t-{tenant}.sales.orders"])
     listing = tmp_path / "copies.json"  # what a shell loop of `sounding describe` leaves: one indented object after another
     globex = SOUNDING | {"fqn": "t-globex.sales.orders", "num_rows": None, "columns": [{"path": "order_id"}]}
-    listing.write_text(json.dumps(SOUNDING, indent=2) + "\n" + json.dumps(globex, indent=2))
+    # Keep the order deterministic even when this test runs before the fixture dates.
+    current = {"observed_at": "2026-12-10T05:00:00Z"}
+    listing.write_text(json.dumps(SOUNDING | current, indent=2) + "\n" + json.dumps(globex | current, indent=2))
 
     assert main(["--database-url", database, "import", "--coverage", str(listing)]) == 0
     assert capsys.readouterr().out.startswith("2 tenants: 2 added")
@@ -91,7 +93,9 @@ def test_a_table_as_sounding_describes_it_is_a_reading_and_a_coverage_row(catalo
     tenants.record_coverage(catalog, tenants.read_listing(str(listing)))
     readings = {r["rows"]: r["observed_at"] for r in measurements.for_entry(catalog, "t-acme.sales.orders")["history"]}
     assert readings[1300] == "2026-12-09T05:00:00+00:00" and catalog.get("t-acme.sales.orders")["measured"]["rows"] == 1200  # an older harvest is not the newest reading
-    assert tenants.for_definition(catalog, "core.sales.orders", tenant="globex")["rows"][0]["observed_at"] == "2026-12-09T05:00:00+00:00"
+    assert tenants.for_definition(catalog, "core.sales.orders", tenant="globex")["rows"][0]["observed_at"] == "2026-12-10T05:00:00+00:00"
+    tenants.record_coverage(catalog, [globex | {"harvested_at": "2026-12-11T05:00:00Z"}])
+    assert tenants.for_definition(catalog, "core.sales.orders", tenant="globex")["rows"][0]["observed_at"] == "2026-12-11T05:00:00+00:00"
     assert (measured["rows"], measured["bytes"], measured["partitions"], measured["storage"]["total_physical"], measured["source"]) == (
         1200, 3_400_000_000, 730, 900_000_000, "sounding")
 

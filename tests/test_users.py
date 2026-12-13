@@ -235,3 +235,15 @@ def test_mcp_through_a_server_needs_no_database_credentials(people, serve):
     assert "register_project" not in [t["name"] for t in anonymous.tools()]
     with pytest.raises(CatalogError, match="https"):
         Remote("http://catalog.example.com", people["ben"])
+
+
+def test_invalid_preview_never_dispatches_a_delivery(people, serve, monkeypatch):
+    from odcl import alerts
+    calls = []
+    monkeypatch.setattr(alerts, "send", lambda catalog, dry_run: calls.append(dry_run) or {"dry_run": dry_run})
+    endpoint = serve() + "/v1/alerts/send"
+    for value in [None, 0, 1, [], {}, "typo", ""]:
+        assert call(endpoint, "POST", {"dry_run": value}, token=people["etl"])[0] == 400
+    assert calls == []
+    assert call(endpoint, "POST", {"dry_run": "true "}, token=people["etl"])[1]["dry_run"] is True
+    assert calls == [True]

@@ -34,7 +34,7 @@ A model version's pins reach its project's `uses` links. Importing the newest ve
 
 ## Try it
 
-You need Python 3.14 or later and a PostgreSQL database the catalog may create its tables in.
+You need Python 3.14 or later and a PostgreSQL 14 or newer database where the catalog can create its tables.
 
 ```sh
 uv sync --all-extras

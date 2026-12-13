@@ -58,7 +58,7 @@ def record(catalog: Catalog, results: list[dict], source: str) -> dict:
                      when, str(r.get("run") or when.isoformat())[:300]))
     with db.transaction():
         for key, test, kind, status, failures, message, when, run in rows:
-            pinned = catalog.history.revision_at(key, when) or catalog.history.head(key)
+            pinned = catalog.history.revision_at(key, when)
             inserted = db.execute("""INSERT INTO quality_results (entry_key, entry_revision, source, run, test, test_kind, status, failures, message,
                                                                   observed_at, recorded_by)
                                      VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (source, run, test, entry_key) DO NOTHING
@@ -112,31 +112,50 @@ def dbt_results(path: str) -> list[dict]:
 def _view(r: dict) -> dict:
     return {"entry": r["entry_key"], "test": r["test"], "kind": r["test_kind"], "status": r["status"], "failures": r["failures"], "message": r["message"],
             "observed_at": stamp(r["observed_at"]), "revision": r["entry_revision"], "source": r["source"], "run": r["run"],
-            **({"current": r["entry_revision"] == r["head"]} if "head" in r else {})}
+            **({"current": None if r["entry_revision"] is None else r["entry_revision"] == r["head"]} if "head" in r else {})}
 
 
-def latest(catalog: Catalog, keys: list[str], at: datetime | None = None) -> list[dict]:
+def _latest(catalog: Catalog, keys: list[str], at: datetime | None = None) -> list[dict]:
     """The newest result of each test on these entries, as of `at` (default now)."""
     rows = catalog.db.execute("""SELECT DISTINCT ON (q.entry_key, q.source, q.test) q.*, e.head_revision AS head
                                  FROM quality_results q JOIN entries e ON e.key = q.entry_key
                                  WHERE q.entry_key = ANY(%s) AND (%s::timestamptz IS NULL OR q.observed_at <= %s)
                                  ORDER BY q.entry_key, q.source, q.test, q.observed_at DESC, q.id DESC""", (list(keys), at, at)).fetchall()
-    return [_view(r) for r in rows]
+    return rows
+
+
+def latest(catalog: Catalog, keys: list[str], at: datetime | None = None) -> list[dict]:
+    return [_view(r) for r in _latest(catalog, keys, at)]
+
+
+def by_entry(catalog: Catalog, keys, at=None, tenant=None) -> dict[str, list[dict]]:
+    """Batch the same copy inheritance and column expansion for entry pages and impact."""
+    from .tenants import marks, named, sources
+    origins = sources(catalog, keys, named(catalog, tenant))
+    tables = {s["key"] for group in origins.values() for s in group if s["key"].startswith("table:")}
+    children: dict[str, list[str]] = {}
+    if tables:
+        for r in catalog.db.execute("""SELECT e.key, r.body->>'table' AS parent FROM entries e JOIN revisions r ON e.head_revision = r.id
+                                      WHERE e.kind = 'column' AND r.body->>'kind' = 'column' AND r.body->>'table' = ANY(%s) ORDER BY e.key""",
+                                    (list(tables),)):
+            children.setdefault(r["parent"], []).append(r["key"])
+    expanded = {key: [(entry, marks(s) if s["via"] else {}) for s in group for entry in [s["key"], *children.get(s["key"], [])]]
+                for key, group in origins.items()}
+    results: dict[str, list[dict]] = {}
+    for row in _latest(catalog, list({k for group in expanded.values() for k, _ in group}), at):
+        results.setdefault(row["entry_key"], []).append({**_view(row), "id": row["id"]})
+    return {key: [{**r, **mark} for k, mark in group for r in results.get(k, [])] for key, group in expanded.items()}
 
 
 def for_entry(catalog: Catalog, name: str, at=None, tenant: str | None = None) -> dict:
     """The newest result of each test on a table (and its columns) or a column, as of `at`. A copy of a definition
     also gets the results of the tests on its definition, marked `from_definition`; a definition read with `tenant`
     also gets those on that tenant's registered copy, marked with the `tenant`."""
-    from .tenants import marks, named, sources
     key = catalog.resolve(name, ("table", "column"))
     if isinstance(at, str):
         from .times import moment
         at = moment(at, "at")
-    found = []
-    for source in sources(catalog, [key], named(catalog, tenant))[key]:
-        keys = [source["key"], *(r["entry_key"] for r in catalog.history.columns(source["key"]))] if key.startswith("table:") else [source["key"]]
-        found += [{**r, **(marks(source) if source["via"] else {})} for r in latest(catalog, keys, at)]
+    found = [{k: v for k, v in row.items() if k != "id"} for row in by_entry(catalog, [key], at, tenant)[key]]
     return {"key": key, "at": stamp(at) if at else None, "results": found,
             "failing": [r for r in found if r["status"] in BAD], "status": _status(found)}
 

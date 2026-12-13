@@ -248,3 +248,38 @@ button.copy { padding: 1px 8px; font-size: 12px; color: var(--ink-2); }
 .pager input[type="number"] { width: 5em; font: inherit; padding: 3px 6px; border-radius: 8px; border: 1px solid var(--axis); background: var(--surface); color: var(--ink); }
 .controls input[type="search"] { font: inherit; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--axis); background: var(--surface); color: var(--ink); min-width: 240px; }
 tr[hidden] { display: none; }
+
+/* Keep wide data inside its labelled scroll region. */
+main, main > *, .controls > *, .two > *, .explorer-layout > *, .search, .search input { min-width: 0; }
+main, .facts dd, .top { overflow-wrap: anywhere; }
+.facts { grid-template-columns: minmax(min-content, max-content) minmax(0, 1fr); }
+.controls { flex-wrap: wrap; }
+.controls :is(input, select), .graph, .table-scroll { max-width: 100%; }
+.table-scroll { overflow: auto; margin-bottom: 12px; }
+.table-scroll:focus-visible, .graph:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.table-scroll table { overflow-wrap: normal; }
+.table-scroll td { max-width: 34rem; overflow-wrap: break-word; }
+.comparison { margin-bottom: 16px; }
+.comparison h2 { margin-top: 0; }
+#menu { display: none; }
+@media (max-width: 1100px) {
+  .top { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px 12px; padding: 10px 16px; }
+  .top nav { display: none; }
+  .top nav.open { display: flex; flex-wrap: wrap; gap: 8px 18px; grid-column: 1 / -1; grid-row: 2; }
+  #menu { display: block; }
+  .account { grid-row: 1; grid-column: 3; max-width: 25vw; overflow: hidden; text-overflow: ellipsis; }
+  .search { margin: 0; grid-column: 1 / -1; grid-row: 3; }
+  .two, .explorer-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  main { padding: 16px; }
+  h1 { font-size: 1.45rem; }
+  .top { gap: 6px 8px; padding: 8px 12px; }
+  .brand { white-space: normal; font-size: 14px; line-height: 1.2; }
+  .facts { grid-template-columns: minmax(0, 1fr); }
+  .facts dt:not(:first-child) { margin-top: 6px; }
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .controls { gap: 10px; }
+  .controls label { max-width: 100%; }
+  .graph { padding: 8px; }
+}

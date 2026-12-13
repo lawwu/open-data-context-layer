@@ -69,7 +69,7 @@ def test_a_project_using_data_that_fails_a_test_is_in_the_overview(catalog):
     catalog.use("board", ["core.sales.daily_totals"])
     quality.record(catalog, [{"entry": "core.sales.daily_totals.amount", "test": "not_negative", "status": "fail", "observed_at": "2026-01-01T00:00:00Z"}], "dbt")
     assert catalog.overview()["failing_and_used"] == [{"project": "project:board", "key": "table:core.sales.daily_totals",
-                                                       "failing": "column:core.sales.daily_totals.amount", "test": "not_negative"}]
+                                                       "failing": "column:core.sales.daily_totals.amount", "test": "not_negative", "status": "fail"}]
 
 
 def test_dbt_test_results_are_read_from_run_results(database, tmp_path):

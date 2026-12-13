@@ -137,12 +137,16 @@ class Definitions:
         self.table(required_target(action["target"]), {"description": (described.get("description") or "")[:4000] or None,
                                            "source": {self.importer: {"repository": self.repository, "file": action.get("filePath"), "declared": True}}})
 
-    def relation(self, action: dict) -> None:
+    def dependencies(self, relation: dict) -> set[str]:
+        declared = {required_target(t) for t in relation.get("dependencyTargets") or []}
+        return declared | set(lineage.tables(relation.get("selectQuery") or "", self.dialect))
+
+    def relation(self, action: dict, dependencies: set[str] | None = None, cyclic: bool = False) -> None:
         relation, target = action["relation"], required_target(action["target"])
         sql = relation.get("selectQuery") or ""
         described = relation.get("relationDescriptor") or {}
         notes = {".".join(c.get("path") or []).lower(): c.get("description") for c in described.get("columns") or []}
-        reads = sorted({*(required_target(t) for t in relation.get("dependencyTargets") or []), *lineage.tables(sql, self.dialect)} - {target})
+        reads = sorted((self.dependencies(relation) if dependencies is None else dependencies) - {target})
         for table in reads:
             self.table(table)
         self.table(target, {
@@ -161,8 +165,9 @@ class Definitions:
             level[name] = {c: "unknown" for c in sorted(self.known_columns(table))}
         outputs = lineage.selected(sql, self.dialect, schema)
         traced: dict[str, str] = {}
-        if not outputs:  # SQL nothing can read: whatever the catalog knew of these columns is no longer this definition
+        if cyclic or not outputs:
             self.unreadable.append(target)
+        if not outputs:  # whatever the catalog knew of these columns is no longer this definition
             for name in sorted(self.known_columns(target)):
                 self.column(target, name, {"definition": "", "derived_from": [], "tags": ["lineage:partial"], "source": {self.importer: {"file": action.get("filePath")}}})
         for name in outputs:
@@ -171,6 +176,7 @@ class Definitions:
                 expression, parents, complete = lineage.column_parents(name, sql, self.dialect, schema)
             except Exception:  # noqa: BLE001 - a column sqlglot cannot trace is kept, marked as partial
                 pass
+            complete = complete and not cyclic
             upstream = sorted({self.column(rel, clean(col)) for rel, col in parents if rel and rel != target})
             self.column(target, clean(name), {"definition": (expression or "")[:4000], "derived_from": upstream,
                                               "tags": [] if complete else ["lineage:partial"], "description": (notes.get(name) or "")[:4000] or None,
@@ -188,15 +194,19 @@ def definition_entries(catalog: Catalog, repository: str, compiled: list[dict], 
             out.declaration(action)
     relations = {required_target(a["target"]): a for a in compiled if a.get("relation") and a.get("target")}
     done: set[str] = set()
+    cyclic: set[str] = set()
+    dependencies = {key: out.dependencies(action["relation"]) for key, action in relations.items()}
 
     def visit(target: str, path: tuple = ()):
-        if target in done or target in path:  # a cycle is Dataform's to report; register what can be
+        if target in done:
             return
-        for dependency in relations[target]["relation"].get("dependencyTargets") or []:
-            if fqn(dependency) in relations:
-                visit(required_target(dependency), (*path, target))
+        if target in path:
+            cyclic.update(path[path.index(target):])
+            return
+        for dependency in sorted((dependencies[target] & relations.keys()) - {target}):
+            visit(dependency, (*path, target))
         done.add(target)
-        out.relation(relations[target])
+        out.relation(relations[target], dependencies[target], target in cyclic)
     for target in sorted(relations):
         visit(target)
     return out

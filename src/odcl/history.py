@@ -116,3 +116,67 @@ class History:
                                  WHERE r.entry_key = %s AND l.relation = %s AND l.target_key = %s AND l.target_revision = %s
                                  ORDER BY r.seq LIMIT 1""", (source, relation, target, target_revision)).fetchone()
         return row["id"] if row else None
+
+    def pinned(self, ids) -> dict[str, dict]:
+        """The exact revisions named by a set of pins, in one query."""
+        return {r["id"]: r for r in self.db.execute("SELECT * FROM revisions WHERE id = ANY(%s)", (list(set(ids)),))}
+
+    def legacy_states(self, uses) -> dict[tuple[str, str, str], str]:
+        """Reconstruct old acknowledgements without changing any immutable revision or digest."""
+        missing = [(u["project"], u["key"], p["revision"]) for u in uses if u["key"].startswith("table:")
+                   for p in u["pins"] if "state" not in p and p.get("via") != "model"]
+        if not missing:
+            return {}
+        rows = self.db.execute("""
+            WITH first_use AS (
+                SELECT p.project, p.target, p.pin, min(r.seq) AS seq
+                FROM unnest(%s::text[], %s::text[], %s::text[]) AS p(project, target, pin)
+                JOIN revisions r ON r.entry_key = p.project
+                JOIN revision_links l ON l.source_revision = r.id AND l.target_key = p.target AND l.target_revision = p.pin AND l.relation = 'uses'
+                GROUP BY p.project, p.target, p.pin)
+            SELECT f.*, coalesce(c.id, f.pin) AS state FROM first_use f JOIN revisions t ON t.id = f.pin
+            LEFT JOIN LATERAL (SELECT id FROM revisions WHERE body->>'kind' = 'column' AND body->>'table' = f.target
+                               AND seq BETWEEN t.seq AND f.seq ORDER BY seq DESC LIMIT 1) c ON true""",
+            tuple(list(values) for values in zip(*missing, strict=True)))
+        return {(r["project"], r["target"], r["pin"]): r["state"] for r in rows}
+
+    def states(self, keys) -> dict[str, str]:
+        """Newest head touching each entry, including the columns of each requested table."""
+        return {r["key"]: r["id"] for r in self.db.execute("""
+            SELECT DISTINCT ON (key) key, id FROM (
+              SELECT e.key, r.id, r.seq FROM entries e JOIN revisions r ON r.id = e.head_revision WHERE e.key = ANY(%(keys)s)
+              UNION ALL
+              SELECT r.body->>'table', r.id, r.seq FROM entries e JOIN revisions r ON r.id = e.head_revision
+              WHERE e.kind = 'column' AND r.body->>'kind' = 'column' AND r.body->>'table' = ANY(%(keys)s)
+            ) touched ORDER BY key, seq DESC""", {"keys": list(keys)})}
+
+    def uses(self, project=None, revision=None, targets=None) -> list[dict]:
+        """Read each project's use and all its pins together. A historical read must belong to the named project."""
+        if revision is not None:
+            from .store import require
+            row = self.revision(revision, project)
+            require(project and row and row["body"]["kind"] == "project", "not_found", f"{project} has no revision {revision}")
+            assert row is not None
+            projects = [row]
+        else:
+            projects = self.db.execute("""
+                SELECT r.entry_key, r.body FROM entries e JOIN revisions r ON r.id = e.head_revision
+                WHERE e.kind = 'project' AND (%(project)s::text IS NULL OR e.key = %(project)s)
+                  AND (%(targets)s::text[] IS NULL OR EXISTS (
+                     SELECT FROM revision_links l WHERE l.source_revision = e.head_revision AND l.relation = 'uses'
+                     AND l.target_key = ANY(%(targets)s))) ORDER BY e.key""",
+                {"project": project, "targets": list(targets) if targets is not None else None})
+        return [{"project": p["entry_key"], "owner": p["body"].get("owner"), "key": link["to"], "purpose": link.get("note"),
+                 "linked_revision": link["revision"], "pins": link.get("pins") or [link]}
+                for p in projects for link in p["body"]["links"] if link["relation"] == "uses" and (targets is None or link["to"] in targets)]
+
+    def upstream(self, revisions) -> list[dict]:
+        """Pinned derived-from edges. UNION visits each revision once, even for cycles or shared parents."""
+        return self.db.execute("""
+            WITH RECURSIVE reach(id) AS (
+                SELECT unnest(%s::text[]) UNION
+                SELECT l.target_revision FROM reach JOIN revision_links l ON l.source_revision = reach.id WHERE l.relation = 'derived_from')
+            SELECT s.entry_key AS via, s.id AS via_revision, t.entry_key AS key, t.id AS revision, t.body
+            FROM reach JOIN revisions s USING (id) JOIN revision_links l ON l.source_revision = s.id
+            JOIN revisions t ON t.id = l.target_revision WHERE l.relation = 'derived_from'
+            ORDER BY s.entry_key, t.entry_key, s.id, t.id""", (list(revisions),)).fetchall()
