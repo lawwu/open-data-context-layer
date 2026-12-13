@@ -78,24 +78,63 @@ def record(catalog: Catalog, rows: list[dict], source: str) -> dict:
             unresolved.append(said["entry"])
             continue
         said["observed_at"] = said["observed_at"] or now
-        if key not in wanted or wanted[key]["observed_at"] <= said["observed_at"]:
-            wanted[key] = said
+        wanted.setdefault(key, {})[said["observed_at"]] = {**said, "source": source.strip()[:100], "recorded_by": catalog.actor}
     out = {"added": 0, "unchanged": 0}
-    with catalog.db.transaction():
-        newest = {r["entry_key"]: r for r in catalog.db.execute(
-            "SELECT DISTINCT ON (entry_key) * FROM table_measurements WHERE entry_key = ANY(%s) ORDER BY entry_key, observed_at DESC, id DESC", (sorted(wanted),))}
-        for key, said in wanted.items():
+    db = catalog.db
+
+    def same(a, b):
+        return a is not None and all(a[f] == b[f] for f in FIELDS)
+
+    def save(key, sample, times):
+        db.execute("""INSERT INTO table_measurements (entry_key, source, row_count, bytes, modified_at, partitions, expires_at, storage,
+                                                      observed_at, checked_at, recorded_by, confirmations)
+                      VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                   (key, sample["source"], sample["row_count"], sample["bytes"], sample["modified_at"], sample["partitions"], sample["expires_at"],
+                    Jsonb(sample["storage"]) if sample["storage"] else None, times[0], times[-1], sample["recorded_by"], times[1:-1]))
+
+    with db.transaction():
+        catalog._lock_entries(wanted)
+        newest = {r["entry_key"]: r for r in db.execute(
+            "SELECT DISTINCT ON (entry_key) * FROM table_measurements WHERE entry_key = ANY(%s) ORDER BY entry_key, checked_at DESC, id DESC", (sorted(wanted),))}
+        for key, incoming in wanted.items():
             before = newest.get(key)
-            if before is not None and all(before[f] == said[f] for f in FIELDS):
-                catalog.db.execute("UPDATE table_measurements SET checked_at = greatest(checked_at, %s) WHERE id = %s", (said["observed_at"], before["id"]))
-                out["unchanged"] += 1
+            if len(incoming) == 1 and (not before or min(incoming) > before["checked_at"]):
+                when, sample = next(iter(incoming.items()))
+                if before and same(before, sample):
+                    db.execute("""UPDATE table_measurements SET checked_at = %s,
+                                  confirmations = CASE WHEN observed_at = checked_at THEN confirmations ELSE array_append(confirmations, checked_at) END
+                                  WHERE id = %s""", (when, before["id"]))
+                    out["unchanged"] += 1
+                else:
+                    save(key, sample, [when])
+                    out["added"] += 1
                 continue
-            catalog.db.execute("""INSERT INTO table_measurements (entry_key, source, row_count, bytes, modified_at, partitions, expires_at, storage,
-                                                                  observed_at, checked_at, recorded_by)
-                                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                               (key, source.strip()[:100], said["row_count"], said["bytes"], said["modified_at"], said["partitions"], said["expires_at"],
-                                Jsonb(said["storage"]) if said["storage"] else None, said["observed_at"], said["observed_at"], catalog.actor))
-            out["added"] += 1
+
+            # Replay the known observations in time order only for backfills, corrections and batches.
+            points = {}
+            for r in db.execute("SELECT * FROM table_measurements WHERE entry_key = %s ORDER BY id", (key,)):
+                for at in [r["observed_at"], *r["confirmations"], r["checked_at"]]:
+                    points[at] = r
+            groups: list[tuple[dict, list]] = []
+            changed = False
+            for at in sorted(points.keys() | incoming.keys()):
+                previous = groups[-1][0] if groups else None
+                sample = points.get(at)
+                if at in incoming:
+                    repeated = same(sample, incoming[at])
+                    if not repeated:
+                        sample = incoming[at]
+                        changed = True
+                    out["unchanged" if repeated or same(previous, sample) else "added"] += 1
+                assert sample is not None
+                if same(previous, sample):
+                    groups[-1][1].append(at)
+                else:
+                    groups.append((sample, [at]))
+            if changed:
+                db.execute("DELETE FROM table_measurements WHERE entry_key = %s", (key,))
+                for sample, times in groups:
+                    save(key, sample, times)
     return {**out, "empty": empty, "unresolved": sorted(set(unresolved))}
 
 
@@ -110,7 +149,7 @@ def latest(catalog: Catalog, keys: list[str]) -> dict[str, dict]:
     if not keys:
         return {}
     return {r["entry_key"]: _view(r) for r in catalog.db.execute(
-        "SELECT DISTINCT ON (entry_key) * FROM table_measurements WHERE entry_key = ANY(%s) ORDER BY entry_key, observed_at DESC, id DESC", (list(keys),))}
+        "SELECT DISTINCT ON (entry_key) * FROM table_measurements WHERE entry_key = ANY(%s) ORDER BY entry_key, checked_at DESC, id DESC", (list(keys),))}
 
 
 def annotate(catalog: Catalog, summaries: list[dict]) -> list[dict]:
@@ -128,7 +167,7 @@ def for_entry(catalog: Catalog, name: str, limit: int = 30) -> dict:
     key = catalog.resolve(name, ("table", "column"))
     table = catalog._heads([key])[key]["body"]["table"] if key.startswith("column:") else key
     limit = max(1, min(int(limit or 30), 500))
-    rows = [_view(r) for r in catalog.db.execute("SELECT * FROM table_measurements WHERE entry_key = %s ORDER BY observed_at DESC, id DESC LIMIT %s", (table, limit + 1))]
+    rows = [_view(r) for r in catalog.db.execute("SELECT * FROM table_measurements WHERE entry_key = %s ORDER BY checked_at DESC, id DESC LIMIT %s", (table, limit + 1))]
     return {"key": table, "measured": rows[0] if rows else None, "history": rows[:limit], "more": len(rows) > limit}
 
 

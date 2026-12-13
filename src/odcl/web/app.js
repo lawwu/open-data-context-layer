@@ -39,12 +39,13 @@ function s(tag, attrs, ...children) {
 // Who is signed in: with single sign-on, the browser's session cookie; otherwise an API token pasted once and kept
 // for this tab only (sessionStorage), sent as a bearer token.
 const TOKEN = "odcl-token";
-async function api(path, { method = "GET", body, retried = false } = {}) {
+async function api(path, { method = "GET", body, retried = false, signal } = {}) {
   const token = sessionStorage.getItem(TOKEN);
   const headers = { Accept: "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}),
                     ...(body !== undefined ? { "Content-Type": "application/json" } : {}) };
-  const response = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, credentials: "same-origin" });
+  const response = await fetch(path, { method, headers, signal, body: body !== undefined ? JSON.stringify(body) : undefined, credentials: "same-origin" });
   const answer = await response.json().catch(() => ({ error: { message: `${response.status} ${response.statusText}` } }));
+  signal?.throwIfAborted();
   if (response.status === 401 && !retried) {
     if (answer.error?.sign_in && !token) {
       location.href = `${answer.error.sign_in}?next=${enc(location.pathname + location.hash)}`;
@@ -55,7 +56,7 @@ async function api(path, { method = "GET", body, retried = false } = {}) {
     if (given && given.trim()) {
       sessionStorage.setItem(TOKEN, given.trim());
       showAccount();
-      return api(path, { method, body, retried: true });
+      return api(path, { method, body, retried: true, signal });
     }
   }
   if (!response.ok) throw Object.assign(new Error(answer.error?.message || response.statusText), { code: answer.error?.code, status: response.status });
@@ -188,26 +189,35 @@ function rollupRows(entry) {
 }
 
 // A definition's tenants: the roll-ups first, then each tenant on request.
-function tenantsSection(entry) {
+function tenantsSection(api, entry) {
   const t = entry.tenants;
   if (!t || t.rollups === undefined) return null;
   const covered = t.coverage, rows = h("div", {});
+  let offset = 0;
+  const more = h("button", { type: "button", onclick: () => load() }, "Show more tenants");
+  const error = h("span", { role: "alert" });
   const load = async (event) => {
-    if (!event.target.open || rows.childNodes.length) return;
-    rows.replaceChildren(h("p", { class: "muted" }, "Loading…"));
+    if (more.disabled || (event && (!event.target.open || rows.childNodes.length))) return;
+    more.disabled = true;
+    error.textContent = "";
     try {
-      const found = await api(`/v1/entries/${enc(entry.key)}/tenants?limit=200`);
-      rows.replaceChildren(table(["Tenant", "Table", "Rows", "Data", "Differs", "Of this tenant"], found.rows.map((r) => [
+      const found = await api(`/v1/entries/${enc(entry.key)}/tenants?limit=${PAGE_SIZE}&offset=${offset}`);
+      rows.append(table(["Tenant", "Table", "Rows", "Data", "Differs", "Of this tenant"], found.rows.map((r) => [
         r.tenant ? h("a", { href: tenantHref(entry.key, r.tenant), title: `Read ${short(entry.key)} for ${r.tenant}` }, r.tenant) : h("span", { class: "muted" }, "not named"),
         r.copy ? entryLink(r.copy, r.path) : r.path ? h("code", { class: "muted", title: "Listed, not registered" }, r.path) : "",
         r.rows === null ? "" : r.rows.toLocaleString(), [r.first, r.last].filter(Boolean).join(" to "),
         [r.missing_columns.length ? h("div", {}, "lacks ", r.missing_columns.join(", ")) : null, r.extra_columns.length ? h("div", {}, "adds ", r.extra_columns.join(", ")) : null],
         [r.claims.map((c) => h("div", {}, claimBadge(c.claim, c.severity), " ", c.says)),
           r.joins.map((j) => h("div", {}, h("span", { class: j.works ? "status good" : "status critical" }, j.works ? "join works" : "join does not work"), " ",
-            j.match_rate === null ? "" : `${percent(j.match_rate)} matched`))]])),
-        found.more ? h("p", { class: "muted" }, `The first ${found.rows.length} of them, those with something to say first. odcl tenants ${short(entry.key)} --limit N lists more.`) : null);
-    } catch (error) {
-      rows.replaceChildren(h("p", { class: "muted" }, error.message));
+            j.match_rate === null ? "" : `${percent(j.match_rate)} matched`))]])));
+      offset += found.rows.length;
+      more.hidden = !found.more;
+      more.textContent = "Show more tenants";
+    } catch (err) {
+      if (err.name !== "AbortError") error.textContent = `Tenant list unavailable. ${err.message} `;
+      more.textContent = "Retry";
+    } finally {
+      more.disabled = false;
     }
   };
   return [h("h2", { id: "tenants" }, `Tenants (${t.tenants.toLocaleString()})`),
@@ -218,7 +228,7 @@ function tenantsSection(entry) {
     (t.unresolved || []).length ? h("p", {}, h("span", { class: "status warning" }, "△ unresolved"), ` ${plural(t.unresolved.length, "name")} in table paths of no known tenant: `,
       h("span", { class: "muted" }, `${t.unresolved.slice(0, 20).join(", ")}${t.unresolved.length > 20 ? ", …" : ""}`)) : null,
     (t.across_tenants || []).length ? h("p", { class: "muted" }, "Across tenants, not a tenant's copy: ", t.across_tenants.map((k, n) => [n ? ", " : "", entryLink(k, short(k))])) : null,
-    h("details", { ontoggle: load }, h("summary", {}, "Each tenant"), rows)];
+    h("details", { ontoggle: load }, h("summary", {}, "Each tenant"), rows, error, more)];
 }
 
 function sourceOf(item) {
@@ -292,20 +302,57 @@ function joinsSection(entry) {
     h("p", { class: "muted" }, "Joins someone measured. A foreign key is exact; these say what a join did, and which do not work."), joinRows(joins)] : null;
 }
 
-async function changesSection(key, since) {
-  const box = h("div", {});
-  const show = async (from) => {
-    const d = await api(`/v1/entries/${enc(key)}/diff${from ? `?since=${enc(from)}` : ""}`);
-    box.replaceChildren(
-      h("p", { class: "muted" }, d.from ? ["From ", h("code", {}, d.from.revision), " (", when(d.from.at), ") to ", h("code", {}, d.to.revision), " (", when(d.to.at), ")",
-        d.severity ? [": the worst change is ", severityBadge(d.severity)] : ": nothing changed"] : "Since it was first registered."),
-      d.changes.length ? table(["What", "Change", "Before", "After", ""], d.changes.map((c) => [
-        c.key === key ? "this entry" : entryLink(c.key, c.key.split(".").pop()), c.change,
-        c.added ? (c.removed.length ? c.removed.map(short).join(", ") : "") : fmt(c.before), c.added ? (c.added.length ? c.added.map(short).join(", ") : "") : fmt(c.after),
-        severityBadge(c.severity)])) : null);
+// Each optional section owns its retries, errors and busy state. The primary entry stays usable.
+function deferred(label, work) {
+  const box = h("div", { "aria-label": label, role: "region" });
+  let request = 0;
+  box.show = async (...args) => {
+    const current = ++request;
+    box.setAttribute("aria-busy", "true");
+    fill(box, h("p", { class: "muted" }, `Loading ${label.toLowerCase()}…`));
+    try {
+      const content = await work(...args);
+      if (current !== request) return;
+      fill(box, content);
+      centerGraphs(box);
+    } catch (error) {
+      if (current !== request || error.name === "AbortError") return;
+      fill(box, h("div", { class: "error", role: "alert" }, `${label} unavailable. ${error.message} `,
+        h("button", { type: "button", onclick: () => box.show(...args) }, "Retry")));
+    } finally {
+      if (current === request) box.removeAttribute("aria-busy");
+    }
   };
-  await show(since);
-  box.show = show;
+  box.show();
+  return box;
+}
+
+function impactLink(project, key, label) {
+  return h("a", { href: `${entryHref(key)}?project=${enc(project)}`, title: `Compare with ${short(project)}’s recorded use` }, label);
+}
+
+async function projectComparison(api, project, key) {
+  const items = await api(`/v1/impact?project=${enc(project)}`);
+  const item = items.find((i) => i.key === key && i.kind !== "failing");
+  return h("section", { class: "card comparison" },
+    h("h2", {}, "Changes since use by ", entryLink(project, short(project))),
+    item ? [item.purpose ? h("p", {}, "Used for ", item.purpose) : null,
+      item.kind === "retired" ? retiredBadge() : changedBadge(item.severity),
+      item.changes.map((c) => h("p", {}, entryLink(c.key, short(c.key).split(".").pop()), " · ", c.change, " · ",
+        c.added ? c.removed.map(short).join(", ") : fmt(c.before), " → ", c.added ? c.added.map(short).join(", ") : fmt(c.after)))]
+      : h("p", {}, "No outstanding change for this project and entry."));
+}
+
+async function changesSection(api, key, since) {
+  const box = h("div", {});
+  const d = await api(`/v1/entries/${enc(key)}/diff${since ? `?since=${enc(since)}` : ""}`);
+  fill(box,
+    h("p", { class: "muted" }, d.from ? ["From ", h("code", {}, d.from.revision), " (", when(d.from.at), ") to ", h("code", {}, d.to.revision), " (", when(d.to.at), ")",
+      d.severity ? [": the worst change is ", severityBadge(d.severity)] : ": nothing changed"] : "Since it was first registered."),
+    d.changes.length ? table(["What", "Change", "Before", "After", ""], d.changes.map((c) => [
+      c.key === key ? "this entry" : entryLink(c.key, c.key.split(".").pop()), c.change,
+      c.added ? (c.removed.length ? c.removed.map(short).join(", ") : "") : fmt(c.before), c.added ? (c.added.length ? c.added.map(short).join(", ") : "") : fmt(c.after),
+      severityBadge(c.severity)])) : null);
   return box;
 }
 
@@ -332,10 +379,14 @@ function facts(pairs) {
   return h("dl", { class: "facts" }, pairs.filter(([, v]) => v !== null && v !== undefined && v !== "").map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
 }
 
+function scrollTable(label, content) {
+  return h("div", { class: "table-scroll", tabindex: 0, role: "region", "aria-label": label }, content);
+}
+
 function table(headers, rows, empty = "Nothing recorded.") {
   if (!rows.length) return h("p", { class: "muted" }, empty);
-  return h("table", {}, h("thead", {}, h("tr", {}, headers.map((x) => h("th", { scope: "col" }, x)))),
-    h("tbody", {}, rows.map((cells) => h("tr", {}, cells.map((c) => h("td", {}, c))))));
+  return scrollTable(headers.filter(Boolean).join(", "), h("table", {}, h("thead", {}, h("tr", {}, headers.map((x) => h("th", { scope: "col" }, x)))),
+    h("tbody", {}, rows.map((cells) => h("tr", {}, cells.map((c) => h("td", {}, c)))))));
 }
 
 function showTooltip(event, lines) {
@@ -348,9 +399,10 @@ function showTooltip(event, lines) {
 }
 const hideTooltip = () => { tooltip.hidden = true; };
 
-function render(...nodes) {
+function renderPage(...nodes) {
   hideTooltip();
-  main.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
+  fill(main, ...nodes);
+  centerGraphs(main);
   main.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
@@ -362,6 +414,19 @@ function failure(error) {
 // ---- the lineage graph ----------------------------------------------------------------------------------------
 // Upstream to the left, downstream to the right, one column per hop. Each node names its kind in words beside its
 // color, so the color never carries identity alone; the tables under the graph say the same in text.
+function centerGraphs(root) {
+  requestAnimationFrame(() => {
+    if (!root.isConnected) return;
+    for (const box of root.querySelectorAll(".graph")) {
+      const focus = box.querySelector(".node.focus");
+      if (!focus) continue;
+      const node = focus.getBoundingClientRect(), area = box.getBoundingClientRect();
+      box.scrollLeft += node.left - area.left + (node.width - box.clientWidth) / 2;
+      box.scrollTop += node.top - area.top + (node.height - box.clientHeight) / 2;
+    }
+  });
+}
+
 function lineageGraph(lineage) {
   const focus = { ...lineage, depth: 0, side: 0 };
   const nodes = [focus,
@@ -430,7 +495,7 @@ function lineageGraph(lineage) {
 }
 
 // ---- the lineage explorer: every edge, laid out in columns by steps from the focus -----------------------------
-async function explorerPage(key, params) {
+async function explorerPage({ render, api }, key, params) {
   const direction = params.get("direction") || "both", depth = params.get("depth") || "", level = params.get("level") || "column";
   const projects = params.get("projects") === "1";
   const go = (next) => {
@@ -449,9 +514,10 @@ async function explorerPage(key, params) {
     select("Depth", depth, [["", "all steps"], ["1", "1 step"], ["2", "2 steps"], ["3", "3 steps"], ["5", "5 steps"]], (v) => go({ depth: v })),
     select("Show", level, [["column", "columns"], ["table", "tables"]], (v) => go({ level: v })),
     h("label", {}, h("input", { type: "checkbox", checked: projects, onchange: (e) => go({ projects: e.target.checked ? "1" : "" }) }), " projects that use it"),
-    h("input", { type: "search", placeholder: "Highlight…", "aria-label": "Highlight entries whose name contains", oninput: (e) => highlight(e.target.value) }));
+    g.nodes.length > 1 && h("input", { type: "search", placeholder: "Highlight…", "aria-label": "Highlight entries whose name contains", oninput: (e) => highlight(e.target.value) }));
   if (g.nodes.length === 1) {
-    render(h("h1", {}, `Lineage of ${focus.title}`), controls, h("p", { class: "muted" }, "No lineage is recorded for this entry, in this direction and depth."));
+    render(h("h1", {}, "Lineage of ", entryLink(focus.key, focus.title)), controls,
+      h("p", { class: "muted" }, g.truncated ? "The graph was truncated. Try a smaller depth." : "No lineage is recorded in this direction and depth."));
     return;
   }
 
@@ -584,7 +650,7 @@ function lineageLists(lineage) {
 // ---- pages ----------------------------------------------------------------------------------------------------
 const retiredBadge = () => h("span", { class: "status warning", title: "No longer at its source" }, "retired");
 
-async function glossaryPage() {
+async function glossaryPage({ render, api }) {
   const terms = await api("/v1/glossary");
   const byDomain = new Map();
   for (const t of terms) byDomain.set(t.domain || "", [...(byDomain.get(t.domain || "") || []), t]);
@@ -597,7 +663,7 @@ async function glossaryPage() {
         plural(t.meant_by, "entry", "entries"), t.status || ""]))]) : h("p", { class: "muted" }, "No glossary term yet. Add one with odcl term add."));
 }
 
-async function overviewPage() {
+async function overviewPage({ render, api }) {
   const [overview, models, runs] = await Promise.all([api("/v1/overview"), api("/v1/models"), api("/v1/runs?limit=8")]);
   const tile = (value, label, href) => h(href ? "a" : "div", { class: "card tile", href }, h("div", { class: "value" }, value.toLocaleString()), h("div", { class: "label" }, label));
   render(
@@ -607,14 +673,14 @@ async function overviewPage() {
       tile(overview.counts.table, "tables", "#/tables"), tile(overview.counts.column, "columns", "#/search?kind=column"),
       tile(overview.counts.project, "projects", "#/projects"), tile(models.length, "model versions", "#/models")),
     h("h2", {}, "Changed after a project used it"),
-    table(["Project", "Uses", ""], overview.changed_since_used.map((c) => [entryLink(c.project), entryLink(c.key), changedBadge(c.severity)]),
+    table(["Project", "Uses", ""], overview.changed_since_used.map((c) => [entryLink(c.project), impactLink(c.project, c.key, short(c.key)), impactLink(c.project, c.key, changedBadge(c.severity))]),
       "Every project uses data as it is defined now."),
     h("h2", {}, "Gone from its source while a project uses it"),
-    table(["Project", "Uses", ""], (overview.retired_but_used || []).map((c) => [entryLink(c.project), entryLink(c.key), retiredBadge()]),
+    table(["Project", "Uses", ""], (overview.retired_but_used || []).map((c) => [entryLink(c.project), impactLink(c.project, c.key, short(c.key)), impactLink(c.project, c.key, retiredBadge())]),
       `Nothing a project uses has been retired.${overview.retired ? ` ${plural(overview.retired, "table or column", "tables and columns")} retired in all.` : ""}`),
     h("h2", {}, "Failing a test while a project uses it"),
     table(["Project", "Uses", "Failing", "Test"], (overview.failing_and_used || []).map((c) => [entryLink(c.project), entryLink(c.key),
-      c.failing === c.key ? "itself" : entryLink(c.failing, short(c.failing).split(".").pop()), [c.test, " ", qualityBadge("fail")]]),
+      c.failing === c.key ? "itself" : entryLink(c.failing, short(c.failing).split(".").pop()), [c.test, " ", qualityBadge(c.status)]]),
       "Nothing a project uses is failing a test, as far as the results recorded say."),
     h("h2", {}, "Redefined after a document described it"),
     table(["Document", "Describes", ""], (overview.changed_since_described || []).map((c) => [entryLink(c.document), entryLink(c.key), changedBadge()]),
@@ -623,7 +689,7 @@ async function overviewPage() {
     table(["Model version", "Document", ""], (overview.changed_since_relied_on || []).map((c) => [
       h("a", { href: `#/model/${enc(c.model)}/${enc(c.version)}` }, `${c.model} ${c.version}`), entryLink(c.document), changedBadge()]),
       "Every model version relied on its documents as they read now."),
-    h("h2", {}, "Recent model versions"),
+    h("h2", {}, "Recently recorded model versions"),
     table(["Model", "Version", "Trained on", "Recorded"], models.slice(0, 8).map((m) => [entryLink(`project:${m.model}`, m.model),
       h("a", { href: `#/model/${enc(m.model)}/${enc(m.version)}` }, m.version),
       h("a", { href: `#/dataset/${enc(m.dataset_version)}` }, m.dataset_version), when(m.recorded_at)]), "No model version is recorded yet."),
@@ -631,27 +697,71 @@ async function overviewPage() {
     h("p", { class: "muted" }, `Database ${overview.database}`));
 }
 
-async function searchPage(params) {
-  const q = params.get("q") || "", kind = params.get("kind") || "";
+const PAGE_SIZE = 100;
+
+function browseParams(page, params, fields) {
+  const values = {};
+  for (const field of fields) if (params.get(field)) values[field] = params.get(field);
+  const go = (next) => {
+    const query = new URLSearchParams({ ...values, ...next });
+    for (const [k, v] of [...query]) if (!v) query.delete(k);
+    location.hash = `#/${page}${query.size ? `?${query}` : ""}`;
+  };
+  return { values, go, copies: h("label", {}, h("input", { type: "checkbox", checked: values.copies === "1",
+    onchange: (event) => go({ copies: event.target.checked ? "1" : "" }) }), " Show copies") };
+}
+
+// A single extra result tells us whether another page exists without counting every match.
+async function browse(api, path, values, noun, draw) {
+  const list = h("div"), count = h("span", { class: "muted", "aria-live": "polite" }), error = h("span", { role: "alert" });
+  const items = [];
+  const load = async () => {
+    more.disabled = true;
+    more.textContent = "Show more";
+    error.textContent = "";
+    try {
+      const query = new URLSearchParams({ ...values, offset: String(items.length), limit: String(PAGE_SIZE + 1) });
+      const rows = await api(`${path}?${query}`);
+      const next = rows.length > PAGE_SIZE;
+      items.push(...rows.slice(0, PAGE_SIZE));
+      fill(list, draw(items));
+      count.textContent = (next ? "First " : "") + plural(items.length, noun);
+      more.hidden = !next;
+    } catch (e) {
+      if (e.name !== "AbortError") error.textContent = `Could not load ${noun}s. ${e.message} `;
+      more.textContent = "Retry";
+    } finally {
+      more.disabled = false;
+    }
+  };
+  const more = h("button", { type: "button", onclick: load }, "Show more");
+  await load();
+  return { count, content: [list, error, more] };
+}
+
+async function searchPage({ render, api }, params) {
+  const { values, go, copies } = browseParams("search", params, ["q", "kind", "layer", "tenant", "copies", "retired"]);
+  const { q = "", kind = "", layer = "", tenant = "" } = values;
   document.getElementById("q").value = q;
-  const results = await api(`/v1/search?q=${enc(q)}&limit=200${kind ? `&kind=${enc(kind)}` : ""}`);
-  const select = h("select", { "aria-label": "Kind", onchange: (e) => { location.hash = `#/search?q=${enc(q)}${e.target.value ? `&kind=${e.target.value}` : ""}`; } },
-    ["", "table", "column", "project", "document", "term", "domain"].map((k) => h("option", { value: k, selected: k === kind }, k ? `${k}s` : "everything")));
-  const corrected = results[0]?.corrected, some = results.length && "matches_only" in results[0];
-  render(
-    h("h1", {}, q ? `Results for “${q}”` : `All ${kind ? `${kind}s` : "entries"}`),
-    corrected ? h("p", { class: "muted" }, `Nothing found for ${Object.keys(corrected).join(", ")}; showing results for ${Object.values(corrected).join(", ")}.`) : null,
-    some ? h("p", { class: "muted" }, "Nothing matches every word; these match some of them.") : null,
-    h("div", { class: "controls" }, h("span", { class: "muted" }, plural(results.length, "result")), select),
-    results.length ? h("ul", { class: "results" }, results.map((r) => h("li", {},
-      h("div", {}, kindBadge(r.kind), " ", h("a", { class: "title", href: entryHref(r.key) }, r.title),
-        r.layer ? h("span", { class: "muted" }, ` · ${r.layer}`) : null, r.dtype ? h("span", { class: "muted" }, ` · ${r.dtype}`) : null,
-        r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, standsNote(r),
-        measuredLine(r.measured) ? h("span", { class: "muted" }, ` · ${measuredLine(r.measured)}`) : null, r.retired ? [" ", retiredBadge()] : null,
-        r.matches_only?.length ? h("span", { class: "muted" }, ` · only ${r.matches_only.join(", ")}`) : null),
-      (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t),
-        t.on !== r.key ? h("span", { class: "muted" }, ` · about ${t.on.split(".").pop()}`) : null)),
-      r.match ? matchLine(r) : r.description ? h("p", {}, plainWords(r)) : null))) : h("p", { class: "muted" }, "Nothing matches any word."));
+  const kindChoice = select("Kind", kind, ["", "table", "column", "project", "document", "term", "domain"].map((k) => [k, k ? `${k}s` : "everything"]), (v) => go({ kind: v }));
+  const filter = (label, field, value) => h("label", {}, label, " ", h("input", { type: "search", value, size: 12, onchange: (e) => go({ [field]: e.target.value.trim() }) }));
+  const resultsPage = await browse(api, "/v1/search", values, "result", (results) => {
+    const corrected = results[0]?.corrected, some = results.length && "matches_only" in results[0];
+    return [
+      corrected ? h("p", { class: "muted" }, `Nothing found for ${Object.keys(corrected).join(", ")}; showing results for ${Object.values(corrected).join(", ")}.`) : null,
+      some ? h("p", { class: "muted" }, "Nothing matches every word; these match some of them.") : null,
+      results.length ? h("ul", { class: "results" }, results.map((r) => h("li", {},
+        h("div", {}, kindBadge(r.kind), " ", h("a", { class: "title", href: tenant && ["column", "table"].includes(r.kind) ? tenantHref(r.key, tenant) : entryHref(r.key) }, r.title),
+          r.layer ? h("span", { class: "muted" }, ` · ${r.layer}`) : null, r.dtype ? h("span", { class: "muted" }, ` · ${r.dtype}`) : null,
+          r.used_by ? h("span", { class: "muted" }, ` · used by ${plural(r.used_by, "project")}`) : null, standsNote(r),
+          measuredLine(r.measured) ? h("span", { class: "muted" }, ` · ${measuredLine(r.measured)}`) : null, r.retired ? [" ", retiredBadge()] : null,
+          r.matches_only?.length ? h("span", { class: "muted" }, ` · only ${r.matches_only.join(", ")}`) : null),
+        (r.traps || []).map((t) => h("p", { class: "trap-line" }, claimBadge("trap", t.severity), " ", t.says, tenantNote(t),
+          t.on !== r.key ? h("span", { class: "muted" }, ` · about ${t.on.split(".").pop()}`) : null)),
+        r.match ? matchLine(r) : r.description ? h("p", {}, plainWords(r)) : null))) : h("p", { class: "muted" }, "Nothing matches any word.")];
+  });
+  render(h("h1", {}, q ? `Results for “${q}”` : `All ${kind ? `${kind}s` : "entries"}`),
+    h("div", { class: "controls" }, resultsPage.count, kindChoice, filter("Layer", "layer", layer), filter("Tenant", "tenant", tenant), copies), resultsPage.content);
 }
 
 // Where a document's words are: its section and an excerpt with the words the search matched marked.
@@ -661,14 +771,14 @@ function matchLine(r) {
     excerpt.split("**").map((part, n) => (n % 2 ? h("mark", {}, part) : part)));
 }
 
-async function entryPage(key, params = new URLSearchParams()) {
+async function entryPage({ render, api }, key, params = new URLSearchParams()) {
   const tenant = params.get("tenant") || "";
   const entry = await api(`/v1/entries/${enc(key)}${tenant ? `?tenant=${enc(tenant)}` : ""}`);
   const taken = new Set((entry.from_definition || {}).fields || []);  // what a copy has from its definition
   const fromDefinition = (field, value) => value === null || value === undefined ? null : taken.has(field) ? [value, tenantNote({ from_definition: true })] : value;
   const at = entry.at_tenant;
   remember(entry);
-  if (entry.kind === "document") return documentPage(entry);
+  if (entry.kind === "document") return documentPage(render, entry);
   const isModel = entry.kind === "project" && entry.model_versions.length > 0;
   const parts = [
     h("div", {}, kindBadge(entry.kind), isModel ? [" ", h("span", { class: "badge" }, "model")] : null, entry.retired ? [" ", retiredBadge()] : null),
@@ -681,6 +791,7 @@ async function entryPage(key, params = new URLSearchParams()) {
       at.missing_columns.length ? `It lacks ${at.missing_columns.join(", ")}. ` : null, at.extra_columns.length ? `It adds ${at.extra_columns.join(", ")}. ` : null,
       h("a", { href: entryHref(entry.key) }, "Read for every tenant")) : null,
     knownTraps(entry),
+    params.has("project") ? deferred("Project comparison", () => projectComparison(api, params.get("project"), entry.key)) : null,
     h("div", { class: "card", id: "entry-facts" }, facts([
       ["Key", [h("code", {}, entry.key), entry.kind === "table" || entry.kind === "column" ? [" ", copyButton(short(entry.key))] : null]],
       ["Table", entry.table ? entryLink(entry.table) : null],
@@ -722,15 +833,18 @@ async function entryPage(key, params = new URLSearchParams()) {
     }
     parts.push(h("h2", {}, "Uses"),
       isModel ? h("p", { class: "muted" }, "What its newest model version was trained on is recorded here at import, pinned to the definitions that version used.") : null,
-      table(["Entry", "Kind", "For", ""], entry.uses.map((u) => [entryLink(u.key, u.title), kindBadge(u.kind), u.purpose || "", u.changed_since ? changedBadge(u.severity) : ""]),
+      table(["Entry", "Kind", "For", ""], entry.uses.map((u) => [entryLink(u.key, u.title), kindBadge(u.kind), u.purpose || "", u.changed_since ? impactLink(entry.key, u.key, changedBadge(u.severity)) : ""]),
         "This project has recorded no use of data yet."));
   } else {
-    parts.push(tenantsSection(entry));
-    const lineage = await api(`/v1/entries/${enc(entry.key)}/lineage?direction=both`);
-    if (lineage.system === "bigquery") {
+    parts.push(tenantsSection(api, entry));
+    if (entry.system === "bigquery") {
       parts.find((part) => part && part.id === "entry-facts").append(h("div", { class: "console-row" }, consoleLink(gcp.table(entry.kind === "column" ? entry.table : entry.key), "Open in BigQuery")));
     }
-    parts.push(h("h2", {}, ["Lineage ", h("a", { class: "aside", href: `#/lineage/${enc(entry.key)}` }, "Explore →")]), lineageGraph(lineage), lineageLists(lineage));
+    parts.push(h("h2", {}, ["Lineage ", h("a", { class: "aside", href: `#/lineage/${enc(entry.key)}` }, "Explore →")]),
+      deferred("Lineage", async () => {
+        const lineage = await api(`/v1/entries/${enc(entry.key)}/lineage?direction=both`);
+        return [lineageGraph(lineage), lineageLists(lineage)];
+      }));
     if (entry.kind === "table") {
       const columns = table(["Column", "Type", "Description"], entry.columns.map((c) => [[entryLink(c.key, c.title.split(".").pop()),
           (entry.traps || []).some((t) => t.on === c.key) ? [" ", h("span", { class: "status warning", title: "A document records a trap about this column" }, "△ trap")] : null],
@@ -749,12 +863,13 @@ async function entryPage(key, params = new URLSearchParams()) {
       parts.push(h("h2", {}, `Columns (${entry.columns.length})`),
         entry.columns.length > 8 ? h("div", { class: "controls" }, h("input", { type: "search", placeholder: "Filter columns…", "aria-label": "Filter columns by name, type or description", oninput: narrow })) : null,
         columns, none);
-      const proposals = (await api(`/v1/privacy/proposals?table=${enc(entry.key)}&min_confidence=medium`).catch(() => ({}))).proposals || [];
-      if (proposals.length) {
-        parts.push(h("details", {}, h("summary", { class: "muted" }, `${plural(proposals.length, "column")} may hold personal data and say nothing about it yet`),
-          h("p", { class: "muted" }, "Proposed from their names, glossary terms and descriptions, not their values. Review with odcl privacy propose --write FILE."),
-          table(["Column", "Category", "Why", "Confidence"], proposals.map((p) => [entryLink(p.key, p.key.split(".").pop()), p.data_category, p.reason, p.confidence]))));
-      }
+      parts.push(deferred("Privacy proposals", async () => {
+        const { proposals } = await api(`/v1/privacy/proposals?table=${enc(entry.key)}&min_confidence=medium`);
+        if (!proposals.length) return null;
+        return h("details", {}, h("summary", { class: "muted" }, `${plural(proposals.length, "column")} may hold personal data and say nothing about it yet`),
+          h("p", { class: "muted" }, "These suggestions use column names, glossary terms and descriptions. Review with odcl privacy propose --write FILE."),
+          table(["Column", "Category", "Why", "Confidence"], proposals.map((p) => [entryLink(p.key, p.key.split(".").pop()), p.data_category, p.reason, p.confidence])));
+      }));
       if ((entry.retired_columns || []).length) {
         parts.push(h("details", {}, h("summary", { class: "muted" }, `${plural(entry.retired_columns.length, "column")} no longer at the source`),
           table(["Column", "Type", "Description"], entry.retired_columns.map((c) => [entryLink(c.key, c.title.split(".").pop()), c.dtype || "", c.description || ""]))));
@@ -762,21 +877,21 @@ async function entryPage(key, params = new URLSearchParams()) {
     }
     parts.push(h("h2", {}, "Used by"),
       table(["Project", "How", "Through", "For", ""], entry.used_by.map((u) => [entryLink(u.project), u.how, u.through === entry.key ? "this entry" : entryLink(u.through),
-        u.purpose || "", u.changed_since ? changedBadge() : ""]), "No project depends on this."));
+        u.purpose || "", u.changed_since ? impactLink(u.project, u.through, changedBadge()) : ""]), "No project depends on this."));
     if (entry.kind === "table" && entry.usage) {
       const u = entry.usage;
       parts.push(h("h2", {}, "Usage"), h("p", {}, u.reads ? [`Read by ${plural(u.reads, "query job")}${u.shapes ? ` through ${plural(u.shapes, "query shape")}` : ""} in the last ${u.window_days} days, last `, when(u.last_read), "."]
           : h("span", { class: "muted" }, `No synced query job read it in the last ${u.window_days} days.`)),
         u.read_with.length ? [h("h3", {}, "Often read with"), table(["Table", "Jobs that read both"], u.read_with.map((r) => [r.key ? entryLink(r.key, r.table) : r.table, String(r.jobs)]))] : null);
     }
-    if (entry.kind === "table") parts.push(await historySection(entry.key));
+    if (entry.kind === "table") parts.push(deferred("Query history", () => historySection(api, entry.key)));
   }
   parts.push(joinsSection(entry), documentedIn(entry));
   if ((entry.quality?.results || []).length) {
     parts.push(h("h2", {}, ["Quality ", qualityBadge(entry.quality.status)]), qualityTable(entry.quality.results, entry.key));
   }
   if (entry.kind === "table" || entry.kind === "column") {
-    const changes = await changesSection(entry.key);
+    const changes = deferred("Changes", (since) => changesSection(api, entry.key, since));
     parts.push(h("h2", {}, "What changed"), changes,
       h("h2", {}, "History"), table(["Revision", "By", "When", ""], entry.history.map((r, n) => [h("code", {}, r.revision), r.registered_by, when(r.at),
         n ? h("button", { type: "button", class: "link", onclick: () => changes.show(r.revision) }, "changes since") : ""])));
@@ -797,16 +912,12 @@ function sources(source) {
   return found.length ? found.join(", ") : "registered by hand";
 }
 
-async function historySection(key) {
-  try {
-    const history = await api(`/v1/query-history?table=${enc(short(key))}&since=30d&limit=20`);
-    if (!history.jobs.length) return h("div", {});
-    return h("div", {}, h("h2", {}, `Query jobs in the last 30 days (${history.totals.jobs})`),
-      table(["Job", "Read or write", "State", "Created"], history.jobs.map((j) => [[h("code", {}, j.job_id), " ", consoleLink(gcp.job(j.project, j.location, j.job_id))], j.roles.join(", "), stateBadge(j.state, j.outcome), when(j.created)])),
-      history.more ? h("p", { class: "muted" }, "More jobs than shown.") : null);
-  } catch {
-    return h("div", {});
-  }
+async function historySection(api, key) {
+  const history = await api(`/v1/query-history?table=${enc(short(key))}&since=30d&limit=20`);
+  if (!history.jobs.length) return h("p", { class: "muted" }, "No query jobs recorded in the last 30 days.");
+  return h("div", {}, h("h2", {}, `Query jobs in the last 30 days (${history.totals.jobs})`),
+    table(["Job", "Read or write", "State", "Created"], history.jobs.map((j) => [[h("code", {}, j.job_id), " ", consoleLink(gcp.job(j.project, j.location, j.job_id))], j.roles.join(", "), stateBadge(j.state, j.outcome), when(j.created)])),
+    history.more ? h("p", { class: "muted" }, "More jobs than shown.") : null);
 }
 
 // ---- documents ------------------------------------------------------------------------------------------------
@@ -954,7 +1065,7 @@ function markdown(source, doc = {}) {
 // A document's description is its first paragraph, which is Markdown: as words alone where it sits among other entries.
 const plainWords = (entry) => (entry.kind === "document" && entry.description ? markdown(entry.description).map((b) => b.textContent).join(" ") : entry.description);
 
-function documentPage(d) {
+function documentPage(render, d) {
   const safeUrl = /^https?:\/\//.test(d.url || "") ? d.url : null;
   const bySection = new Map();
   for (const link of d.describes) {
@@ -1013,7 +1124,7 @@ function qualityTable(results, key) {
   return table(["Test", "On", "Status", "Failing", "When", "Source"], results.map((r) => [
     r.kind && r.kind !== r.test ? [r.test, h("span", { class: "muted" }, ` · ${r.kind}`)] : r.test,
     [r.entry === key ? "this entry" : entryLink(r.entry, r.from_definition || r.tenant ? short(r.entry) : short(r.entry).split(".").pop()), tenantNote(r)], qualityBadge(r.status),
-    r.failures ? r.failures.toLocaleString() : "", [when(r.observed_at), r.current === false ? h("div", { class: "muted" }, "before its latest revision") : null],
+    r.failures ? r.failures.toLocaleString() : "", [when(r.observed_at), r.current === null ? h("div", { class: "muted" }, "Definition at test time unknown") : r.current === false ? h("div", { class: "muted" }, "before its latest revision") : null],
     r.source]));
 }
 
@@ -1021,6 +1132,14 @@ function reliedOn(trace) {
   return (trace.relied_on || []).length ? [h("h2", {}, `Relied on (${trace.relied_on.length})`),
     table(["Document", "Revision", "For", ""], trace.relied_on.map((d) => [entryLink(d.document, d.title), h("code", {}, d.revision), d.why || "",
       d.changed_since ? h("span", { class: "status warning", title: "The page was corrected after this version relied on it" }, "△ corrected since") : ""]))] : [];
+}
+
+function verificationBanner(data) {
+  if (data.checks?.written_again_before_snapshot || data.verification === "conflict") {
+    return h("div", { class: "error", role: "alert" }, h("strong", {}, "Conflicting writes. "),
+      "The recorded producer cannot be confirmed. Other writers before the snapshot include ", (data.checks.written_by || []).join(", "), ".");
+  }
+  return data.verification === "incomplete" ? h("div", { class: "missing" }, "Incomplete evidence. Review the missing links below.") : null;
 }
 
 function missingList(missing) {
@@ -1061,7 +1180,8 @@ function filesSteps(files) {
 }
 
 function fieldSources(c) {
-  return (c.derived_from || []).map((d, n) => [n ? ", " : "", entryLink(`column:${d.column ?? d}`, d.column ?? d), d.changed_since ? [" ", changedBadge()] : ""]);
+  const direct = (c.derived_from || []).map((d, n) => [n ? ", " : "", entryLink(`column:${d.column ?? d}`, d.column ?? d), d.changed_since ? [" ", changedBadge()] : ""]);
+  return [direct, (c.upstream || []).map((e) => h("div", {}, "Upstream · ", short(e.via), " ← ", entryLink(e.key, short(e.key)), " ", h("code", {}, e.revision)))];
 }
 
 function lineageCell(status) {
@@ -1069,16 +1189,17 @@ function lineageCell(status) {
     : status === "not_claimed" ? h("span", { class: "muted" }, "not claimed") : h("span", { class: "status warning" }, `△ ${status}`);
 }
 
-async function modelPage(name, version) {
+async function modelPage({ render, api }, name, version) {
   const trace = await api(`/v1/models/${enc(name)}/versions/${enc(version)}/trace`);
   const p = trace.produced_by, read = trace.read;
-  if (read.kind === "gcs_files") return modelOnFilesPage(trace);
+  if (read.kind === "gcs_files") return modelOnFilesPage(render, trace);
   render(
     h("div", {}, kindBadge("project"), h("span", { class: "muted" }, " model version")),
     h("h1", {}, `${trace.model} ${trace.version}`),
-    h("p", { class: "sub" }, "From the training task back to the raw column behind each input, as pinned when the model was trained."),
+    verificationBanner(read),
+    h("p", { class: "sub" }, "Training inputs and the definitions pinned when the dataset was built."),
     h("ol", { class: "trace" },
-      step("Model artifact", trace.artifact.uri, `generation ${trace.artifact.generation}`, `sha256 ${trace.artifact.sha256}`, consoleLink(gcp.object(trace.artifact.uri))),
+      step("Model artifact", trace.artifact.uri, `generation ${trace.artifact.generation}`, `Manifest SHA-256 ${trace.artifact.sha256}`, `Verification method · ${trace.artifact.verified_by || "unknown"}`, consoleLink(gcp.object(trace.artifact.uri))),
       step("Trained by", `${p.pipeline_run.split("/").pop()} / task ${p.task}`, h("span", {}, p.pipeline_run, " ", consoleLink(gcp.pipelineRun(p.pipeline_run))),
         p.training_commit ? `training code at commit ${p.training_commit}` : "training code commit not recorded",
         p.prediction_cutoff ? `prediction cutoff ${p.prediction_cutoff}` : null),
@@ -1096,11 +1217,11 @@ async function modelPage(name, version) {
           i.executed_as ? h("span", {}, `BigQuery job in ${i.executed_as.project}, ${i.executed_as.location} · ${i.executed_as.statement_type} `,
             consoleLink(gcp.job(i.executed_as.project, i.executed_as.location, i.executed_as.job_id))) : null),
         step("Defined in", i.defined_in.file || "?", i.defined_in.commit ? `commit ${i.defined_in.commit}` : "no git commit"),
-        step("From raw columns", i.derived_from.length ? i.derived_from.map((c, n) => [n ? ", " : "", entryLink(`column:${c}`, c)]) : "?")))),
+        step("Direct inputs", i.derived_from.length ? fieldSources(i) : "?")))),
     ...reliedOn(trace), ...failingAtTraining(trace), ...missingList(trace.missing));
 }
 
-function modelOnFilesPage(trace) {
+function modelOnFilesPage(render, trace) {
   const p = trace.produced_by, read = trace.read;
   render(
     h("div", {}, kindBadge("project"), h("span", { class: "muted" }, " model version")),
@@ -1110,7 +1231,7 @@ function modelOnFilesPage(trace) {
       : "Trained on files a pipeline exported, not on a BigQuery snapshot. The files prove the exact bytes the trainer read; "
         + "they do not show which build produced them, so no column lineage is claimed below them."),
     h("ol", { class: "trace" },
-      step("Model artifact", trace.artifact.uri, `generation ${trace.artifact.generation}`, `sha256 ${trace.artifact.sha256}`, consoleLink(gcp.object(trace.artifact.uri))),
+      step("Model artifact", trace.artifact.uri, `generation ${trace.artifact.generation}`, `Manifest SHA-256 ${trace.artifact.sha256}`, `Verification method · ${trace.artifact.verified_by || "unknown"}`, consoleLink(gcp.object(trace.artifact.uri))),
       step("Trained by", `${p.pipeline_run.split("/").pop()} / task ${p.task}`, h("span", {}, p.pipeline_run, " ", consoleLink(gcp.pipelineRun(p.pipeline_run))),
         p.training_commit ? `training code at commit ${p.training_commit}` : "training code commit not recorded"),
       step("Read files", h("a", { href: `#/dataset/${enc(read.dataset_version)}` }, read.uri), `${plural(read.objects, "object")}, generations pinned`,
@@ -1123,7 +1244,7 @@ function modelOnFilesPage(trace) {
     ...reliedOn(trace), ...failingAtTraining(trace), ...missingList(trace.missing));
 }
 
-function filesPage(d) {
+function filesPage(render, d) {
   render(
     h("div", {}, h("span", { class: "kind table" }, "dataset version"), " ", h("span", { class: "badge" }, "files")),
     h("h1", {}, d.reference),
@@ -1141,12 +1262,13 @@ function filesPage(d) {
     ...missingList(d.missing));
 }
 
-async function datasetPage(reference) {
+async function datasetPage({ render, api }, reference) {
   const d = await api(`/v1/datasets/${enc(reference)}/trace`);
-  if (d.kind === "gcs_files") return filesPage(d);
+  if (d.kind === "gcs_files") return filesPage(render, d);
   render(
     h("div", {}, h("span", { class: "kind table" }, "dataset version")),
     h("h1", {}, d.reference),
+    verificationBanner(d),
     h("p", { class: "sub" }, "A snapshot handed on by a build, with each field pinned to the definition that build used."),
     h("ol", { class: "trace" },
       step("Snapshot of", entryLink(`table:${d.snapshot_of}`), `taken ${d.snapshot_time}`, h("span", {}, consoleLink(gcp.table(d.snapshot), "Snapshot in BigQuery"))),
@@ -1159,7 +1281,7 @@ async function datasetPage(reference) {
       step("Defined in", d.defined_in.file || "?", d.defined_in.commit ? `commit ${d.defined_in.commit}` : "no git commit")),
     h("h2", {}, `Fields (${d.columns.length})`),
     table(["Field", "Expression", "From", "Lineage"], d.columns.map((c) => [entryLink(`column:${c.column}`, c.field), h("code", {}, c.expression ?? "?"),
-      c.derived_from.map((x, n) => [n ? ", " : "", entryLink(`column:${x.column}`, x.column), x.changed_since ? [" ", changedBadge()] : ""]),
+      fieldSources(c),
       c.lineage === "resolved" ? h("span", { class: "status good" }, "✓ resolved") : h("span", { class: "status warning" }, `△ ${c.lineage}`)])),
     h("h2", {}, "Checks"),
     facts([["Snapshot copies the target", d.checks.snapshot_copies_target ? "yes" : "no"], ["Taken after the build ended", d.checks.snapshot_after_build ? "yes" : "no"],
@@ -1169,18 +1291,18 @@ async function datasetPage(reference) {
 }
 
 function modelVersionsTable(models, withModel = true) {
-  return table([...(withModel ? ["Model"] : []), "Version", "Trained on", "Artifact", "Recorded"], models.map((m) => [
+  return table([...(withModel ? ["Model"] : []), "Version", "Trained on", "Artifact", "Training ended", "Recorded"], models.map((m) => [
     ...(withModel ? [entryLink(`project:${m.model}`, m.model)] : []),
     h("a", { href: `#/model/${enc(m.model)}/${enc(m.version)}` }, m.version),
     h("a", { href: `#/dataset/${enc(m.dataset_version)}` }, m.dataset_version), [h("code", {}, m.artifact), " ", consoleLink(gcp.object(m.artifact))],
-    [when(m.recorded_at), ` by ${m.recorded_by}`]]),
+    when(m.trained_at), [when(m.recorded_at), ` by ${m.recorded_by}`]]),
   "No model version is recorded yet. Import one with odcl import --vertex-manifest.");
 }
 
-async function modelsPage() {
+async function modelsPage({ render, api }) {
   const models = await api("/v1/models");
   render(h("h1", {}, "Model versions"),
-    h("p", { class: "sub" }, "Each trained version of a model, recorded from its training manifest after the catalog checked it against Vertex AI and Cloud Storage. A model is a project; its page lists its versions."),
+    h("p", { class: "sub" }, "Most recently recorded first. The latest version on each project follows training completion time."),
     modelVersionsTable(models));
 }
 
@@ -1189,25 +1311,24 @@ function select(label, value, options, go) {
     options.map(([v, t]) => h("option", { value: v, selected: v === value }, t))));
 }
 
-const PAGE = 100;  // tables a page of the list shows: the server counts and summarises only these
-
-async function tablesPage(params) {
+async function tablesPage({ render, api }, params) {
   const layer = params.get("layer") || "", system = params.get("system") || "", sort = params.get("sort") || "";
+  const copies = params.get("copies") || "", retired = params.get("retired") || "";
   const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
-  const asked = new URLSearchParams({ limit: PAGE, offset: (page - 1) * PAGE });
-  for (const [k, v] of [["layer", layer], ["system", system], ["sort", sort]]) if (v) asked.set(k, v);
+  const asked = new URLSearchParams({ limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE });
+  for (const [k, v] of [["layer", layer], ["system", system], ["sort", sort], ["copies", copies], ["retired", retired]]) if (v) asked.set(k, v);
   const found = await api(`/v1/tables/page?${asked}`);
-  const shown = found.tables, pages = Math.max(1, Math.ceil(found.total / PAGE));
+  const shown = found.tables, pages = Math.max(1, Math.ceil(found.total / PAGE_SIZE));
   const choices = (values) => [["", "all"], ...values.map((v) => [v, v])];
   const href = (next) => {
-    const q = new URLSearchParams({ layer, system, sort, page: "", ...next });  // a new filter or order starts at the first page
+    const q = new URLSearchParams({ layer, system, sort, copies, retired, page: "", ...next });  // a new filter or order starts at the first page
     for (const [k, v] of [...q]) if (!v || (k === "page" && v === "1")) q.delete(k);
     return `#/tables${q.toString() ? `?${q}` : ""}`;
   };
   const go = (next) => { location.hash = href(next); };
-  const first = (page - 1) * PAGE + 1;
+  const first = (page - 1) * PAGE_SIZE + 1;
   const jump = (e) => { const n = parseInt(e.target.value, 10); if (n >= 1 && n <= pages && n !== page) go({ page: String(n) }); else e.target.value = page; };
-  const pager = () => found.total > PAGE ? h("div", { class: "controls pager" },
+  const pager = () => found.total > PAGE_SIZE ? h("div", { class: "controls pager" },
     page > 1 ? h("a", { href: href({ page: String(page - 1) }) }, "← Previous") : h("span", { class: "muted" }, "← Previous"),
     h("label", { class: "muted" }, "Page ", h("input", { type: "number", min: 1, max: pages, value: page, "aria-label": "Page", onchange: jump }), ` of ${pages.toLocaleString()}`),
     page < pages ? h("a", { href: href({ page: String(page + 1) }) }, "Next →") : h("span", { class: "muted" }, "Next →"),
@@ -1216,8 +1337,10 @@ async function tablesPage(params) {
     h("p", { class: "sub" }, "Every table the importers and people have registered. A definition stands for its copies in each tenant. Find a table or a column by searching."),
     h("div", { class: "controls" }, select("Layer", layer, choices(found.layers), (v) => go({ layer: v })),
       select("System", system, choices(found.systems), (v) => go({ system: v })),
-      select("Order", sort, [["", "by name"], ["reads", "most read first"]], (v) => go({ sort: v })), h("span", { class: "muted" }, plural(found.total, "table"))),
-    shown.length ? [pager(), h("table", {},
+      select("Order", sort, [["", "by name"], ["reads", "most read first"]], (v) => go({ sort: v })),
+      h("label", {}, h("input", { type: "checkbox", checked: copies === "1", onchange: (e) => go({ copies: e.target.checked ? "1" : "" }) }), " Show copies"),
+      h("span", { class: "muted" }, plural(found.total, "table"))),
+    shown.length ? [pager(), scrollTable("Tables, usage and measurements", h("table", {},
       h("thead", {}, h("tr", {}, ["Table", "Layer", "System", "Columns", "Rows", "Size", "Used by", "Reads (30d)", "Changed"].map((x, i) => h("th", { scope: "col", class: i >= 3 && i <= 7 ? "num" : null }, x)))),
       h("tbody", {}, shown.map((t) => h("tr", {},
         h("td", {}, entryLink(t.key, t.title), standsNote(t), t.description ? h("div", { class: "muted" }, t.description.length > 140 ? `${t.description.slice(0, 140)}…` : t.description) : null),
@@ -1225,11 +1348,11 @@ async function tablesPage(params) {
         h("td", { class: "num", title: t.measured && t.measured.modified ? `Data last modified ${t.measured.modified.slice(0, 10)}` : null }, t.measured && t.measured.rows !== null ? t.measured.rows.toLocaleString() : "—"),
         h("td", { class: "num" }, (t.measured && bytesText(t.measured.bytes)) || "—"),
         h("td", { class: "num" }, t.used_by ? plural(t.used_by, "project") : "—"), h("td", { class: "num" }, t.reads ? t.reads.toLocaleString() : "—"),
-        h("td", {}, when(t.changed)))))), pager()]
+        h("td", {}, when(t.changed))))))), pager()]
       : h("p", { class: "muted" }, found.total ? "No table on this page." : layer || system ? "No table matches these filters." : "No table is registered yet."));
 }
 
-async function projectsPage() {
+async function projectsPage({ render, api }) {
   const projects = await api("/v1/projects");
   render(h("h1", {}, "Projects"),
     h("p", { class: "sub" }, "Anything that uses data: a model, an analysis, a dashboard. A project with trained versions is a model."),
@@ -1262,13 +1385,13 @@ function runsTable(runs) {
     r.system, stateBadge(r.state, r.outcome), when(r.started), when(r.ended), keys(r.inputs), keys(r.outputs)]), "No run is recorded yet.");
 }
 
-async function runsPage(params) {
+async function runsPage({ render, api }, params) {
   const system = params.get("system") || "";
-  const runs = await api(`/v1/runs?limit=200${system ? `&system=${enc(system)}` : ""}`);
+  const page = await browse(api, "/v1/runs", system ? { system } : {}, "run", runsTable);
   const select = h("select", { "aria-label": "System", onchange: (e) => { location.hash = `#/runs${e.target.value ? `?system=${e.target.value}` : ""}`; } },
     [["", "every system"], ["dataform", "Dataform"], ["vertex", "Vertex AI"], ["openlineage", "OpenLineage"]].map(([v, t]) => h("option", { value: v, selected: v === system }, t)));
   render(h("h1", {}, "Runs"), h("p", { class: "sub" }, "Builds and training runs read from Dataform and Vertex AI, and runs reported over OpenLineage."),
-    h("div", { class: "controls" }, select, h("span", { class: "muted" }, plural(runs.length, "run"))), runsTable(runs));
+    h("div", { class: "controls" }, select, page.count), page.content);
 }
 
 // ---- who is signed in -----------------------------------------------------------------------------------------
@@ -1276,7 +1399,7 @@ async function showAccount() {
   const slot = document.getElementById("account");
   let me = null;
   try { me = (await api("/v1/me")).user; } catch { /* the page says why where it matters */ }
-  slot.replaceChildren(me ? h("a", { href: "#/account", title: `${me.name}, ${me.role}` }, me.display_name || me.name) : "");
+  slot.replaceChildren(me ? h("a", { href: "#/account", title: `${me.name}, ${me.role}` }, me.display_name || me.name) : h("a", { href: "#/account" }, "Sign in"));
 }
 
 async function signOut() {
@@ -1294,7 +1417,7 @@ function deliveryBadge(delivery) {
 }
 
 // alert subscriptions: an editor's own, or everyone's for an admin; sent by odcl alerts send after imports
-async function alertsSection(me) {
+async function alertsSection(api, me) {
   const subscriptions = await api("/v1/alerts/subscriptions");
   const message = h("p", { class: "muted", role: "status" });
   const remove = async (id) => {
@@ -1331,7 +1454,7 @@ async function alertsSection(me) {
     message];
 }
 
-async function accountPage() {
+async function accountPage({ render, api }) {
   const me = (await api("/v1/me")).user;
   if (!me) {
     render(h("h1", {}, "Account"), h("p", {}, "Not signed in. Reading needs no sign-in here; writing needs an API token, which an admin makes with ",
@@ -1340,22 +1463,44 @@ async function accountPage() {
         "Sign in with a token"));
     return;
   }
-  const tokens = await api("/v1/me/tokens");
-  const shown = h("div");
-  const make = async () => {
-    const label = window.prompt("What is this token for? (e.g. laptop, ci)") ?? undefined;
-    const made = await api("/v1/me/tokens", { method: "POST", body: label ? { label } : {} });
-    shown.replaceChildren(h("div", { class: "notice" }, h("p", {}, "Your new token. It is shown this once; keep it secret:"), h("pre", {}, made.token),
-      h("p", { class: "muted" }, "Use it as ODCL_TOKEN for odcl and odcl mcp --server, or as Authorization: Bearer over HTTP.")));
+  const shown = h("div"), list = h("div"), message = h("p", { role: "alert" });
+  const refresh = async () => {
+    const tokens = await api("/v1/me/tokens");
+    fill(list, table(["Token", "For", "Made", "Last used", ""], tokens.map((t) => [
+      h("code", {}, t.id), t.label || "—", when(t.created_at), when(t.last_used_at),
+      h("button", { type: "button", onclick: (event) => update(event, t.id) }, "Revoke")]), "No tokens."));
   };
-  const revoke = async (id) => { await api(`/v1/me/tokens/${enc(id)}/revoke`, { method: "POST" }); route(); };
+  const update = async (event, id) => {
+    const label = id ? "" : window.prompt("What is this token for? (e.g. laptop, ci)");
+    if (label === null) return;
+    const button = event.currentTarget;
+    button.disabled = true;
+    message.textContent = "";
+    try {
+      if (id) {
+        await api(`/v1/me/tokens/${enc(id)}/revoke`, { method: "POST" });
+        if (id === shown.dataset.tokenId) fill(shown);
+      } else {
+        const made = await api("/v1/me/tokens", { method: "POST", body: label.trim() ? { label: label.trim() } : {} });
+        shown.dataset.tokenId = made.id;
+        fill(shown, h("div", { class: "notice" }, h("p", {}, "Copy your new token now. It is shown only once."), h("pre", {}, made.token),
+          h("p", { class: "muted" }, "Use it as ODCL_TOKEN for odcl and odcl mcp --server, or as a bearer token over HTTP.")));
+      }
+      try { await refresh(); } catch (error) {
+        fill(message, "Token updated. Could not refresh the list. ", h("button", { type: "button", onclick: () => refresh().then(() => fill(message)).catch(() => {}) }, "Retry"));
+      }
+    } catch (error) {
+      message.textContent = `Could not ${id ? "revoke" : "create"} token. ${error.message}`;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  await refresh();
   const parts = [h("h1", {}, me.display_name || me.name),
     h("p", { class: "sub" }, `${me.name} · ${me.role}`, me.email ? ` · ${me.email}` : "", me.single_sign_on ? " · signs in with single sign-on" : ""),
-    h("div", { class: "controls" }, h("button", { type: "button", onclick: make }, "Make an API token"), h("button", { type: "button", onclick: signOut }, "Sign out")),
-    shown, h("h2", {}, "Your tokens"),
-    table(["Token", "For", "Made", "Last used", ""], tokens.map((t) => [h("code", {}, t.id), t.label || "—", when(t.created_at), when(t.last_used_at),
-      h("button", { type: "button", onclick: () => revoke(t.id) }, "Revoke")]), "No tokens.")];
-  if (me.role !== "reader") parts.push(...await alertsSection(me));
+    h("div", { class: "controls" }, h("button", { type: "button", onclick: (event) => update(event) }, "Make an API token"), h("button", { type: "button", onclick: signOut }, "Sign out")),
+    message, shown, h("h2", {}, "Your tokens"), list];
+  if (me.role !== "reader") parts.push(...await alertsSection(api, me));
   if (me.role === "admin") {
     const everyone = await api("/v1/users");
     const set = async (name, change) => {
@@ -1502,7 +1647,7 @@ const palette = (() => {
       const e = await loaded;
       if (!e) return h("p", { class: "muted" }, "Could not read it.");
       return e.used_by.length ? h("ul", { class: "palette-answer" }, e.used_by.slice(0, 12).map((u) => h("li", {}, entryLink(u.project), h("span", { class: "muted" }, ` ${u.how}${u.purpose ? ` · ${u.purpose}` : ""}`),
-        u.changed_since ? [" ", changedBadge()] : null)), e.used_by.length > 12 ? h("li", { class: "muted" }, `and ${e.used_by.length - 12} more`) : null)
+        u.changed_since ? [" ", impactLink(u.project, u.through, changedBadge())] : null)), e.used_by.length > 12 ? h("li", { class: "muted" }, `and ${e.used_by.length - 12} more`) : null)
         : h("p", { class: "muted" }, "No project depends on this.");
     });
     const changed = () => answer(async () => {
@@ -1630,34 +1775,51 @@ const palette = (() => {
 // ---- routing --------------------------------------------------------------------------------------------------
 const SITE = document.title;
 
+let navigation;
 async function route() {
+  navigation?.abort();
+  document.body.classList.remove("loading");
+  navigation = new AbortController();
+  const { signal } = navigation;
+  const render = (...nodes) => { if (!signal.aborted) renderPage(...nodes); };
+  const view = { render, api: (path, options = {}) => api(path, options.method === "POST" ? options : { ...options, signal }) };
+  const menu = document.getElementById("menu");
+  menu.setAttribute("aria-expanded", "false");
+  document.querySelector(".top nav").classList.remove("open");
   const [path, query] = (location.hash.slice(1) || "/").split("?");
   const params = new URLSearchParams(query || "");
-  const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
+  let parts;
+  try {
+    parts = path.split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    main.removeAttribute("aria-busy");
+    render(failure(new Error("The page address is malformed.")));
+    return;
+  }
   const pages = {
-    "": () => overviewPage(),
-    search: () => searchPage(params),
-    entry: () => entryPage(parts[1], params),
-    lineage: () => explorerPage(parts[1], params),
-    model: () => modelPage(parts[1], parts[2]),
-    dataset: () => datasetPage(parts.slice(1).join("/")),
-    models: () => modelsPage(),
-    tables: () => tablesPage(params),
-    projects: () => projectsPage(),
-    glossary: () => glossaryPage(),
-    runs: () => runsPage(params),
-    account: () => accountPage(),
+    "": () => overviewPage(view),
+    search: () => searchPage(view, params),
+    entry: () => entryPage(view, parts[1], params),
+    lineage: () => explorerPage(view, parts[1], params),
+    model: () => modelPage(view, parts[1], parts[2]),
+    dataset: () => datasetPage(view, parts.slice(1).join("/")),
+    models: () => modelsPage(view),
+    tables: () => tablesPage(view, params),
+    projects: () => projectsPage(view),
+    glossary: () => glossaryPage(view),
+    runs: () => runsPage(view, params),
+    account: () => accountPage(view),
   };
   const section = { "": "#/", models: "#/models", model: "#/models", tables: "#/tables", projects: "#/projects", glossary: "#/glossary", runs: "#/runs" }[parts[0] || ""];
   for (const link of document.querySelectorAll(".top nav a")) {
     if (link.getAttribute("href") === section) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
-  const page = pages[parts[0] || ""];
+  const page = Object.hasOwn(pages, parts[0] || "") ? pages[parts[0] || ""] : null;
   const box = document.getElementById("q");
   if (parts[0] !== "search" && document.activeElement !== box) box.value = "";  // what an earlier page searched for is not this page's
   main.setAttribute("aria-busy", "true");
-  const slow = setTimeout(() => document.body.classList.add("loading"), 150);  // only a page that takes a moment says it is loading
+  const slow = setTimeout(() => { if (!signal.aborted) document.body.classList.add("loading"); }, 150);  // only a page that takes a moment says it is loading
   try {
     if (!page) throw Object.assign(new Error(`There is no page at ${path}`), { status: 404 });
     await page();
@@ -1665,16 +1827,24 @@ async function route() {
     render(failure(error));
   } finally {
     clearTimeout(slow);
-    document.body.classList.remove("loading");
-    main.removeAttribute("aria-busy");
-    const heading = main.querySelector("h1");
-    document.title = heading ? `${heading.textContent} · ${SITE}` : SITE;
+    if (!signal.aborted) {
+      document.body.classList.remove("loading");
+      main.removeAttribute("aria-busy");
+      const heading = main.querySelector("h1");
+      document.title = heading ? `${heading.textContent} · ${SITE}` : SITE;
+    }
   }
 }
 
+document.getElementById("menu").addEventListener("click", (event) => {
+  const open = document.querySelector(".top nav").classList.toggle("open");
+  event.currentTarget.setAttribute("aria-expanded", String(open));
+});
 document.getElementById("search").addEventListener("submit", (event) => {
   event.preventDefault();
-  location.hash = `#/search?q=${enc(document.getElementById("q").value.trim())}`;
+  const params = new URLSearchParams(location.hash.startsWith("#/search?") ? location.hash.split("?")[1] : "");
+  params.set("q", document.getElementById("q").value.trim());
+  location.hash = `#/search?${params}`;
 });
 {
   const opener = document.getElementById("palette-open");

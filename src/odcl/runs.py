@@ -12,7 +12,11 @@ never moves it back to running; `hold_finished` is that rule as SQL for an upser
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import LiteralString
+
+# Job history is indexed by creation time. Include jobs that could still be running at the start of a window.
+BIGQUERY_OVERLAP = timedelta(hours=6)
 
 RUNNING, SUCCEEDED, FAILED, CANCELLED, SKIPPED, UNKNOWN = "running", "succeeded", "failed", "cancelled", "skipped", "unknown"
 OUTCOMES = (RUNNING, SUCCEEDED, FAILED, CANCELLED, SKIPPED, UNKNOWN)

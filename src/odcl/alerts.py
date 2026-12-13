@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import LiteralString
 
+import hashlib
 import json
 import os
 import re
@@ -135,9 +136,11 @@ def _covers(subscription: dict, finding: dict) -> bool:
     return True
 
 
-def _link(key: str) -> str | None:
+def _link(finding: dict) -> str | None:
     base = os.environ.get("ODCL_PUBLIC_URL")
-    return f"{base.rstrip('/')}/#/entry/{urllib.parse.quote(key, safe='')}" if base else None
+    path = urllib.parse.quote(finding["key"], safe="")
+    query = "" if finding["kind"] == "failing" else "?" + urllib.parse.urlencode({"project": finding["project"]})
+    return f"{base.rstrip('/')}/#/entry/{path}{query}" if base else None
 
 
 def _text(findings: list[dict]) -> str:
@@ -153,8 +156,8 @@ def _text(findings: list[dict]) -> str:
             lines.append(f"    {c['key'].split(':', 1)[1]}: {c['change']}{detail} [{c['severity']}]")
         if len(f["changes"]) > SHOWN:
             lines.append(f"    and {len(f['changes']) - SHOWN} more")
-        if _link(f["key"]):
-            lines.append(f"    {_link(f['key'])}")
+        if url := _link(f):
+            lines.append(f"    {url}")
     return "\n".join(lines)
 
 
@@ -185,7 +188,10 @@ def _reachable(url: str) -> None:
 
 def _post(url: str, payload: dict) -> None:
     _reachable(url)
-    request = urllib.request.Request(url, method="POST", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if "delivery_id" in payload:
+        headers["Idempotency-Key"] = payload["delivery_id"]
+    request = urllib.request.Request(url, method="POST", data=json.dumps(payload).encode(), headers=headers)
     try:
         with urllib.request.build_opener(_NoRedirects).open(request, timeout=10) as response:  # noqa: S310 - checked above
             require(200 <= response.status < 300, "delivery", f"The webhook answered {response.status}")
@@ -220,7 +226,10 @@ def deliver(subscription: dict, found: list[dict]) -> None:
         _post(subscription["address"], {"text": text})
     elif subscription["channel"] == "webhook":
         said = ("project", "key", "kind", "severity", "changes", "failing")
-        _post(subscription["address"], {"source": "odcl", "text": text, "alerts": [{**{k: f[k] for k in said if k in f}, "url": _link(f["key"])} for f in found]})
+        states = sorted((f["project"], f["key"], f["state"]) for f in found)
+        delivery_id = hashlib.sha256(json.dumps([subscription["id"], states]).encode()).hexdigest()
+        _post(subscription["address"], {"source": "odcl", "delivery_id": delivery_id, "text": text,
+                                         "alerts": [{**{k: f[k] for k in said if k in f}, "url": _link(f)} for f in found]})
     else:
         _email(subscription["address"], f"odcl: {len(found)} change{'s' if len(found) != 1 else ''} to data your projects use", text)
 
@@ -232,39 +241,44 @@ def send(catalog: Catalog, dry_run: bool = False) -> dict:
     catalog.allow("importer")
     db, found = catalog.db, findings(catalog)
     out = {"sent": [], "failed": [], "deferred": [], "dry_run": dry_run}
-    for s in db.execute("SELECT * FROM alert_subscriptions ORDER BY id").fetchall():
-        sent = {(r["project_key"], r["entry_key"], r["entry_state"]) for r in db.execute(
-            "SELECT project_key, entry_key, entry_state FROM alert_deliveries WHERE subscription_id = %s AND sent_at IS NOT NULL", (s["id"],))}
-        new = [f for f in found if _covers(s, f) and (f["project"], f["key"], f["state"]) not in sent]
-        if not dry_run:  # what was owed about something no longer there to tell is owed no more
-            owing = {(f["project"], f["key"], f["state"]) for f in new}
-            for r in db.execute("SELECT project_key, entry_key, entry_state FROM alert_deliveries WHERE subscription_id = %s AND sent_at IS NULL",
-                                (s["id"],)).fetchall():
-                if (r["project_key"], r["entry_key"], r["entry_state"]) not in owing:
-                    db.execute("DELETE FROM alert_deliveries WHERE subscription_id = %s AND project_key = %s AND entry_key = %s AND entry_state = %s",
-                               (s["id"], r["project_key"], r["entry_key"], r["entry_state"]))
-        if not new:
-            continue
-        summary = {"subscription": s["id"], "channel": s["channel"], "alerts": [{k: f[k] for k in ("project", "key", "kind", "severity")} for f in new]}
-        if dry_run:
-            out["sent"].append({**summary, "text": _text(new)})
-            continue
-        delivery, waiting = _delivery(db, s["id"])
-        if waiting:
-            out["deferred"].append({**summary, "attempts": delivery["attempts"], "last_error": delivery["last_error"],
-                                    "next_attempt": delivery["next_attempt"]})
-            continue
-        error = None
-        try:
-            deliver(s, new)
-        except (CatalogError, OSError, ValueError) as e:  # urllib's HTTPError and URLError are OSErrors
-            error = str(e)[:500] or type(e).__name__
+    for subscription in db.execute("SELECT id FROM alert_subscriptions ORDER BY id").fetchall():
+        # Hold the claim until success or failure is durable. A crash releases it for retry.
         with db.transaction():
-            for f in new:
-                db.execute("""INSERT INTO alert_deliveries (subscription_id, project_key, entry_key, entry_state, kind, severity, sent_at, error)
-                              VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s::text IS NULL THEN now() END, %s)
-                              ON CONFLICT (subscription_id, project_key, entry_key, entry_state) DO UPDATE SET
-                                attempted_at = now(), attempts = alert_deliveries.attempts + 1, sent_at = excluded.sent_at, error = excluded.error""",
-                           (s["id"], f["project"], f["key"], f["state"], f["kind"], f["severity"], error, error))
-        (out["failed"] if error else out["sent"]).append({**summary, **({"error": error} if error else {})})
+            s = db.execute("SELECT * FROM alert_subscriptions WHERE id = %s FOR UPDATE SKIP LOCKED", (subscription["id"],)).fetchone()
+            if not s:
+                continue
+            sent = {(r["project_key"], r["entry_key"], r["entry_state"]) for r in db.execute(
+                "SELECT project_key, entry_key, entry_state FROM alert_deliveries WHERE subscription_id = %s AND sent_at IS NOT NULL", (s["id"],))}
+            new = [f for f in found if _covers(s, f) and (f["project"], f["key"], f["state"]) not in sent]
+            if not dry_run:  # what was owed about something no longer there to tell is owed no more
+                owing = {(f["project"], f["key"], f["state"]) for f in new}
+                for r in db.execute("SELECT project_key, entry_key, entry_state FROM alert_deliveries WHERE subscription_id = %s AND sent_at IS NULL",
+                                    (s["id"],)).fetchall():
+                    if (r["project_key"], r["entry_key"], r["entry_state"]) not in owing:
+                        db.execute("DELETE FROM alert_deliveries WHERE subscription_id = %s AND project_key = %s AND entry_key = %s AND entry_state = %s",
+                                   (s["id"], r["project_key"], r["entry_key"], r["entry_state"]))
+            if not new:
+                continue
+            summary = {"subscription": s["id"], "channel": s["channel"], "alerts": [{k: f[k] for k in ("project", "key", "kind", "severity")} for f in new]}
+            if dry_run:
+                out["sent"].append({**summary, "text": _text(new)})
+                continue
+            delivery, waiting = _delivery(db, s["id"])
+            if waiting:
+                out["deferred"].append({**summary, "attempts": delivery["attempts"], "last_error": delivery["last_error"],
+                                        "next_attempt": delivery["next_attempt"]})
+                continue
+            error = None
+            try:
+                deliver(s, new)
+            except (CatalogError, OSError, ValueError) as e:  # urllib's HTTPError and URLError are OSErrors
+                error = str(e)[:500] or type(e).__name__
+            with db.transaction():
+                for f in new:
+                    db.execute("""INSERT INTO alert_deliveries (subscription_id, project_key, entry_key, entry_state, kind, severity, sent_at, error)
+                                  VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s::text IS NULL THEN now() END, %s)
+                                  ON CONFLICT (subscription_id, project_key, entry_key, entry_state) DO UPDATE SET
+                                    attempted_at = now(), attempts = alert_deliveries.attempts + 1, sent_at = excluded.sent_at, error = excluded.error""",
+                               (s["id"], f["project"], f["key"], f["state"], f["kind"], f["severity"], error, error))
+            (out["failed"] if error else out["sent"]).append({**summary, **({"error": error} if error else {})})
     return out

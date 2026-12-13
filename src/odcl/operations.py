@@ -106,8 +106,12 @@ def prepare(op: Operation, given: dict) -> dict:
         elif p.kind == "int" and isinstance(value, str):
             require(value.isdigit(), p.name, f"{p.name} is a whole number")
             value = int(value)
-        elif p.kind == "bool" and isinstance(value, str):
-            value = value.lower() in ("1", "true", "yes")
+        elif p.kind == "bool" and value is not None:
+            if isinstance(value, str):
+                word = value.strip().lower()
+                require(word in ("1", "true", "yes", "0", "false", "no"), p.name, f"{p.name} must be true or false")
+                value = word in ("1", "true", "yes")
+            require(isinstance(value, bool), p.name, f"{p.name} must be true or false")
         if p.choices and value is not None and not isinstance(value, bool):
             require(value in p.choices, p.name, f"{p.name} is one of: {', '.join(map(str, p.choices))}")
         out[p.name] = value
@@ -493,7 +497,9 @@ def _diff_text(result, params):
 def _quality_text(result, params):
     return [f"{result['key']}: {result['status'] or 'no results'}" + (f" (as of {result['at']})" if result["at"] else "")] + [
         f"  {r['status']:<5} {short(r['entry'])}  {r['test']}" + (f"  {r['failures']} failing" if r["failures"] else "")
-        + f"  ({r['observed_at']}, {r['source']})" + ("" if r.get("current", True) else "  (before its latest revision)") for r in result["results"]]
+        + f"  ({r['observed_at']}, {r['source']})"
+        + ("" if r.get("current", True) else "  (definition at test time unknown)" if r["current"] is None else "  (before its latest revision)")
+        for r in result["results"]]
 
 
 def _history_text(result, params):
@@ -510,6 +516,16 @@ def _history_text(result, params):
     return out
 
 
+def _upstream(result):
+    return [f"  upstream  {short(edge['via'])} from {short(edge['key'])} at {edge['revision']}"
+            for item in result.get("inputs", result.get("columns", [])) for edge in item.get("upstream", [])]
+
+
+def _verification(trace):
+    writers = trace.get("checks", {}).get("written_by", [])
+    return [f"  snapshot verification  {trace['verification']}" + (f"  conflicting writes by {', '.join(writers)}" if writers else "")] if "verification" in trace else []
+
+
 def _explain_dataset_text(result, params):
     if result.get("kind") == "gcs_files":
         produced, exported = result["produced_by"], result["exported_from"]
@@ -524,22 +540,22 @@ def _explain_dataset_text(result, params):
         out += [f"  {c['field']} = {c.get('expression') or '?'}" + (f"  from {', '.join(d['column'] for d in c['derived_from'])}" if c["derived_from"] else "")
                 + ("" if c["lineage"] == "resolved" else f"  ({c['lineage']})") if "derived_from" in c else f"  {c['field']}  {c['dtype'] or '?'}"
                 for c in result["columns"]]
-        return out + [f"missing: {m}" for m in result["missing"]]
+        return out + _upstream(result) + [f"missing: {m}" for m in result["missing"]]
     produced, job, defined = result["produced_by"], result["executed_as"], result["defined_in"]
-    out = [result["reference"], f"  snapshot of   {result['snapshot_of']}",
+    out = [result["reference"], *_verification(result), f"  snapshot of   {result['snapshot_of']}",
            f"  produced by   {produced['dataform_invocation']} / {produced['target']}  {produced['state']}",
            "  executed as   " + (f"BigQuery job ({job['project']}, {job['location']}, {job['job_id']})  {job['statement_type']}" if job else "unknown"),
            f"  defined in    {_defined(defined)}"]
     for c in result["columns"]:
         out.append(f"  {c['field']} = {c['expression'] or '?'}" + (f"  from {', '.join(d['column'] for d in c['derived_from'])}" if c["derived_from"] else "")
                    + ("" if c["lineage"] == "resolved" else f"  ({c['lineage']})"))
-    return out + [f"missing: {m}" for m in result["missing"]]
+    return out + _upstream(result) + [f"missing: {m}" for m in result["missing"]]
 
 
 def _explain_model_text(result, params):
     produced, artifact, read = result["produced_by"], result["artifact"], result["read"]
-    out = [f"{result['model']} / {result['version']}", f"  produced by   {produced['pipeline_run']} / task {produced['task']}",
-           f"  artifact      {artifact['uri']}#{artifact['generation']}  sha256 {artifact['sha256'][:12]}…"]
+    out = [f"{result['model']} / {result['version']}", *_verification(read), f"  produced by   {produced['pipeline_run']} / task {produced['task']}",
+           f"  artifact      {artifact['uri']}#{artifact['generation']}  sha256 {artifact['sha256'][:12]}…  verification {artifact['verified_by'] or 'unknown'}"]
     if read.get("kind") == "gcs_files":
         out += [f"  read          {read['uri']}  ({_count(read['objects'], 'object')}, generations pinned)",
                 "  written by    " + (f"{read['produced_by']['pipeline_run']} / task {read['produced_by']['task']}" if read["produced_by"]
@@ -561,7 +577,7 @@ def _explain_model_text(result, params):
                                         if i["executed_as"] else "an unknown job") + f", from {_defined(i['defined_in'])}",
                     f"           from {', '.join(i['derived_from']) or '?'}"]
     out += (["  relied on"] + _relied(result["relied_on"])) if result.get("relied_on") else []
-    return out + [f"missing: {m}" for m in result["missing"]]
+    return out + _upstream(result) + [f"missing: {m}" for m in result["missing"]]
 
 
 def _import_text(result, params):
@@ -742,11 +758,12 @@ def _ops() -> list[Operation]:
     return [
         # what is there: the MCP tools come in this order
         Operation("find", "search tables, columns and projects; a definition stands for its copies",
-                  lambda c, query="", kind=None, layer=None, limit=50, retired=False, tenant=None, copies=False:
-                  c.find(query, kind, layer, limit, retired=bool(retired), tenant=tenant, copies=bool(copies)),
+                  lambda c, query="", kind=None, layer=None, limit=50, retired=False, tenant=None, copies=False, offset=0:
+                  c.find(query, kind, layer, limit, retired=bool(retired), tenant=tenant, copies=bool(copies), offset=offset),
                   (Param("query", kind="words", cli="positional", nargs="*", metavar="WORDS", http="q", mcp="query", default="",
                          mcp_help="Words every result must contain. Empty lists everything."),
                    Param("kind", choices=("table", "column", "project", "document", "term", "domain"), mcp="kind"),
+                   Param("offset", kind="int", default=0, mcp="offset", mcp_schema={"minimum": 0}),
                    Param("layer", mcp="layer", mcp_help="Only data of this layer, e.g. bronze, silver or gold."),
                    Param("limit", kind="int", default=50, mcp="limit", mcp_schema={"minimum": 1, "maximum": 200}),
                    Param("retired", "include tables and columns no longer at their source", kind="bool"),
@@ -794,8 +811,9 @@ def _ops() -> list[Operation]:
                            "Joins known not to work come first, with why. Check this before joining tables; a foreign key (in get_entry) "
                            "is exact, these are evidence. A definition lists the joins measured for every tenant; pass `tenant` for one tenant's."),
         Operation("tenants", "a definition's tenants: coverage, what differs between them rolled up, schema differences, then a row per tenant",
-                  lambda c, key, tenant=None, limit=100: c.tenants(key, tenant, limit),
+                  lambda c, key, tenant=None, limit=100, offset=0: c.tenants(key, tenant, limit, offset),
                   (KEY, Param("tenant", "only this tenant's row", mcp="tenant", mcp_help="Only this tenant's row, e.g. acme."),
+                   Param("offset", kind="int", default=0, mcp="offset", mcp_schema={"minimum": 0}),
                    Param("limit", "how many tenants to list", kind="int", default=100, mcp="limit", mcp_schema={"minimum": 1, "maximum": 5000})),
                   cli="tenants", http="GET /v1/entries/{key}/tenants", mcp="tenants_for", text=_tenants_text,
                   mcp_help="The tenants of a definition: a table deployed once per tenant. `tenants` is how many have it and `coverage` what their "
@@ -845,8 +863,10 @@ def _ops() -> list[Operation]:
                                      + "".join(f"\n    {short(t['entry'])}: {t['test']} {t['status']}" for t in i.get("failing", [])) for i in r]
                   or ["Every project uses data as it is defined now, still at its source and passing its tests."]),
         Operation("tables", "every table, with its columns and users counted; a definition stands for its copies",
-                  lambda c, layer=None, system=None, retired=False, sort="key", copies=False: c.tables(layer, system, retired=bool(retired), sort=sort, copies=bool(copies)),
+                  lambda c, layer=None, system=None, retired=False, sort="key", copies=False, limit=None, offset=0:
+                  c.tables(layer, system, retired=bool(retired), sort=sort, copies=bool(copies), limit=limit, offset=offset),
                   (Param("layer"), Param("system"), Param("retired", kind="bool"), Param("sort", choices=("key", "reads"), default="key"),
+                   Param("limit", kind="int"), Param("offset", kind="int", default=0),
                    Param("copies", "list every registered copy of a definition as itself", kind="bool")),
                   cli="tables", http="GET /v1/tables",
                   text=lambda r, p: [f"{t['key']}" + (f"  [{t['layer']}]" if t.get("layer") else "") + f"  {_count(t['columns'], 'column')}"
@@ -865,7 +885,8 @@ def _ops() -> list[Operation]:
         Operation("models", "model versions", lambda c, project=None: c.models(project), (Param("project"),), cli="models", http="GET /v1/models",
                   text=lambda r, p: [f"{m['model']} {m['version']}  trained on {m['dataset_version']}  ({m['recorded_at']})" for m in r]
                   or ["No model version is recorded."]),
-        Operation("runs", "recorded runs", lambda c, system=None, limit=100: c.runs(system, limit), (Param("system"), Param("limit", kind="int", default=100)),
+        Operation("runs", "recorded runs", lambda c, system=None, limit=100, offset=0: c.runs(system, limit, offset),
+                  (Param("system"), Param("limit", kind="int", default=100), Param("offset", kind="int", default=0)),
                   cli="runs", http="GET /v1/runs"),
         Operation("history", "the query jobs that read or wrote a table", _history,
                   (Param("table", "a table key or its BigQuery path", cli="positional", metavar="KEY", required=True),

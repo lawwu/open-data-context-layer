@@ -27,7 +27,7 @@ def graph(catalog: Catalog, name: str, direction: str = "both", depth: int | Non
     for walk, side in (("up", -1), ("down", 1)):
         if direction not in (walk, "both"):
             continue
-        rows = [r for start in starts for r in catalog._walk_edges(start, walk)]
+        rows = catalog._walk_many(starts, walk, depth)
         near: dict[str, list] = {}
         for r in rows:
             near.setdefault(r["near"], []).append(r)
@@ -46,18 +46,17 @@ def graph(catalog: Catalog, name: str, direction: str = "both", depth: int | Non
             if r["near"] in reached and r["far"] in reached:
                 pair = (r["far"], r["near"]) if walk == "up" else (r["near"], r["far"])  # input -> output
                 edges[pair] = {"kind": "copy" if r["copy"] else "derived_from", "changed_since": r["target_revision"] != r["target_head"]}
-    truncated = len(place) > LIMIT
-    if truncated:
-        kept = sorted(place, key=lambda k: (place[k][1], k))[:LIMIT]
-        place = {k: place[k] for k in kept}
-        edges = {pair: e for pair, e in edges.items() if pair[0] in place and pair[1] in place}
-
-    if projects:  # a project uses a table or column; at table level, its uses of columns fold into their tables below
-        for r in catalog.db.execute("""SELECT source_key, target_key, target_revision <> target_head AS changed FROM current_links
-                                       WHERE relation = 'uses' AND target_key = ANY(%s)""", (list(place),)).fetchall():
-            side, d = place[r["target_key"]]
-            place.setdefault(r["source_key"], (1, max(d, 0) + 1 if side >= 0 else 1))
-            edges[(r["target_key"], r["source_key"])] = {"kind": "uses", "changed_since": r["changed"]}
+    if projects:
+        from .impact import impact
+        uses = catalog.history.uses(targets=set(place))
+        changed = {(i["project"], i["key"]) for i in impact(catalog, kinds=("changed", "retired"), uses=uses)}
+        for u in uses:
+            key, project = u["key"], u["project"]
+            side, d = place[key]
+            project_depth = d + 1 if side >= 0 else 1
+            if project not in place or project_depth < place[project][1]:
+                place[project] = (1, project_depth)
+            edges[key, project] = {"kind": "uses", "changed_since": (project, key) in changed}
 
     if level == "table":
         heads = catalog.history.entries(place)
@@ -77,6 +76,11 @@ def graph(catalog: Catalog, name: str, direction: str = "both", depth: int | Non
                                 "changed_since": e["changed_since"] or bool(was and was["changed_since"])}
         place, edges, focus = folded, merged, table_of[focus]
 
+    truncated = len(place) > LIMIT
+    if truncated:
+        kept = sorted(place, key=lambda k: (k != focus, place[k][1], k.startswith("project:"), k))[:LIMIT]
+        place = {k: place[k] for k in kept}
+        edges = {pair: e for pair, e in edges.items() if pair[0] in place and pair[1] in place}
     summaries = {s["key"]: s for s in catalog._summaries(list(place))}
     nodes = [{**summaries[k], "side": side, "depth": d} for k, (side, d) in sorted(place.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0]))]
     return {"focus": focus, "direction": direction, "depth": depth, "level": level, "nodes": nodes,

@@ -276,6 +276,13 @@ class Catalog:
             return
         self.db.execute("SELECT pg_advisory_xact_lock(%s, (hashtextextended(%s, 0) & %s)::int)", (MIGRATIONS_LOCK, key, ENTRY_LOCKS - 1))
 
+    def _lock_entries(self, keys) -> None:
+        """Batch writers acquire the same stripes as single writes, in the order used by imports."""
+        if not self._importing:
+            self.db.execute("""SELECT pg_advisory_xact_lock(%s, stripe)
+                               FROM (SELECT DISTINCT (hashtextextended(k, 0) & %s)::int AS stripe FROM unnest(%s::text[]) k ORDER BY stripe) locks""",
+                            (MIGRATIONS_LOCK, ENTRY_LOCKS - 1, list(keys)))
+
     def _lock_all(self) -> None:
         """Hold every stripe, in order, until the transaction ends. An import takes them all before it writes, so two
         imports run one after the other instead of each holding stripes the other waits for (a deadlock)."""
@@ -501,6 +508,19 @@ class Catalog:
         from .imports import ImportSession
         return ImportSession(self, importer, scope=scope, tables=tables, merge=merge)
 
+    @staticmethod
+    def _use_link(key, pins):
+        """One searchable edge per target. Preserve both baselines when a manual and model use overlap."""
+        main = pins[0]
+        return {"relation": "uses", "to": key, **main,
+                **({"pins": pins, "note": ", ".join(p["note"] for p in pins if p.get("note"))} if len(pins) > 1 else {})}
+
+    @staticmethod
+    def _pins(link):
+        if not link:
+            return []
+        return link.get("pins") or [{k: v for k, v in link.items() if k not in ("relation", "to")}]
+
     def use(self, project: str, keys: list[str], purpose: str | None = None) -> dict:
         """Record that a project used these tables or columns, at the revision each has now."""
         purpose = text(purpose, "purpose", 500, optional=True)
@@ -512,21 +532,35 @@ class Catalog:
             kept = {link["to"]: link for link in body["links"]}
             for name in keys:
                 key = self.resolve(name, ("table", "column"))
-                kept[key] = {"relation": "uses", "to": key, "revision": self._required_head(key)["id"],
-                             "note": purpose if purpose is not None else kept.get(key, {}).get("note")}
+                pins = self._pins(kept.get(key))
+                prior = next((p for p in pins if p.get("via") != "model"), {})
+                pin = {"revision": self._required_head(key)["id"], "note": purpose if purpose is not None else prior.get("note")}
+                if key.startswith("table:"):
+                    pin["state"] = self.history.newest_touching(key)
+                models = [p for p in pins if p.get("via") == "model"]
+                kept[key] = self._use_link(key, [*models, pin])
             body["links"] = [kept[k] for k in sorted(kept)]
             return self._write(body)
 
-    def _use_from_model(self, project: str, pins: list[tuple[str, str, str]]) -> dict:
+    def _use_from_model(self, project: str, pins: list[tuple[str, str, str]], table_state: str | None = None) -> dict:
         """Point a project's model-derived `uses` at what a model version was trained on: (key, revision the build
         pinned, note). Links a person recorded stay; the previous version's links are replaced."""
         with self.db.transaction():
             self._lock(project)
             body = self._required_head(project)["body"]
-            kept = {link["to"]: link for link in body["links"] if link.get("via") != "model"}
+            kept = {}
+            for link in body["links"]:
+                if link["relation"] != "uses":
+                    kept[link["to"]] = link
+                elif manual := [p for p in self._pins(link) if p.get("via") != "model"]:
+                    kept[link["to"]] = self._use_link(link["to"], manual)
             for key, revision, note in pins:
-                notes = [kept[key]["note"]] if kept.get(key, {}).get("via") == "model" else []
-                kept[key] = {"relation": "uses", "to": key, "revision": revision, "note": ", ".join([*notes, note]), "via": "model"}
+                prior = self._pins(kept.get(key))
+                notes = [p["note"] for p in prior if p.get("via") == "model"]
+                pin = {"revision": revision, "note": ", ".join([*notes, note]), "via": "model"}
+                if table_state and key.startswith("table:"):
+                    pin["state"] = table_state
+                kept[key] = self._use_link(key, [pin, *(p for p in prior if p.get("via") != "model")])
             body["links"] = [kept[k] for k in sorted(kept)]
             return self._write(body)
 
@@ -615,8 +649,11 @@ class Catalog:
 
     def _summaries(self, keys: list[str], users=False) -> list[dict]:
         """`_summary` of many entries, in the order given, in a few queries rather than a few per entry."""
+        if not keys:
+            return []
         heads = self._heads(keys)
-        tables = self._heads({heads[k]["body"]["table"] for k in keys if heads[k]["body"]["kind"] == "column"})
+        parents = {heads[k]["body"]["table"] for k in keys if heads[k]["body"]["kind"] == "column"}
+        tables = self._heads(parents) if parents else {}
         counts = self._user_counts([k for k in keys if heads[k]["body"]["kind"] in ("table", "column")]) if users else {}
         out = []
         for key in keys:
@@ -708,6 +745,14 @@ class Catalog:
     def _linked(self, key: str, relation: str, direction: str, revision: str | None = None) -> list[dict]:
         """Entries one link away: what `key` points at (up), or what points at it (down). Up can be asked of an
         older revision of `key`; it answers with what that revision pinned."""
+        if relation == "uses" and direction == "up":
+            from .impact import impact
+            uses = self.history.uses(key, revision)
+            exposed = {i["key"]: i for i in impact(self, kinds=("changed", "retired"), uses=uses)}
+            return [{**summary, "linked_revision": u["linked_revision"], "purpose": u["purpose"],
+                     **({"pins": [{"via": "manual", **p} for p in u["pins"]]} if len(u["pins"]) > 1 else {}),
+                     "changed_since": u["key"] in exposed, "severity": exposed.get(u["key"], {}).get("severity")}
+                    for u, summary in zip(uses, self._summaries([u["key"] for u in uses]), strict=True)]
         if direction == "up":
             rows = self.db.execute("SELECT l.target_key AS other, l.target_revision, l.purpose, l.tenant, t.head_revision AS target_head FROM revision_links l "
                                    "JOIN entries t ON t.key = l.target_key WHERE l.source_revision = %s AND l.relation = %s ORDER BY l.target_key",
@@ -718,26 +763,26 @@ class Catalog:
         out = [{**summary, "linked_revision": r["target_revision"], "changed_since": r["target_revision"] != r["target_head"],
                 **({"purpose": r["purpose"]} if relation == "uses" else {}), **({"tenant": r["tenant"]} if r["tenant"] else {})}
                for r, summary in zip(rows, self._summaries([r["other"] for r in rows]), strict=True)]
-        if relation == "uses" and direction == "up":  # how much what a project used has changed since: see odcl.impact
-            from .impact import impact
-            exposed = {i["key"]: i for i in impact(self, key, revision, kinds=("changed", "retired"))}
-            for u in out:  # a table also changes when its columns do
-                u["severity"] = exposed[u["key"]]["severity"] if u["key"] in exposed else None
-                u["changed_since"] = u["changed_since"] or u["key"] in exposed
         return out
 
     def _walk_edges(self, key: str, direction: str) -> list[dict]:
         """Every lineage edge reachable from `key` going up (to what it is built from) or down, in one recursive query.
         Each row is `near` (closer to `key`) and `far`, with the pinned and head revisions and whether a copy adds it."""
+        return self._walk_many([key], direction)
+
+    def _walk_many(self, keys, direction: str, depth: int | None = None) -> list[dict]:
+        """Bound recursion in SQL. Unlimited walks deduplicate by key alone to stop cycles."""
         mine, other = ("source_key", "target_key") if direction == "up" else ("target_key", "source_key")
+        step = "reach.d + 1" if depth is not None else "0"
         return self.db.execute(f"""
-                WITH RECURSIVE copies AS MATERIALIZED (SELECT * FROM copy_edges), reach(key) AS (
-                  SELECT %s::text COLLATE "C"
+                WITH RECURSIVE copies AS MATERIALIZED (SELECT * FROM copy_edges), reach(key, d) AS (
+                  SELECT k COLLATE "C", 0 FROM unnest(%(keys)s::text[]) AS k
                   UNION
-                  SELECT l.far FROM reach CROSS JOIN LATERAL {_edges(mine, other)} l)
+                  SELECT l.far, {step} FROM reach CROSS JOIN LATERAL {_edges(mine, other)} l
+                  WHERE %(depth)s::int IS NULL OR reach.d < %(depth)s)
                 SELECT l.near, l.far, l.target_revision, l.target_head, l.copy
-                FROM reach CROSS JOIN LATERAL {_edges(mine, other)} l
-                ORDER BY l.far""", (key,)).fetchall()
+                FROM (SELECT DISTINCT key FROM reach) reach CROSS JOIN LATERAL {_edges(mine, other)} l
+                ORDER BY l.far""", {"keys": keys, "depth": depth}).fetchall()
 
     def _walk(self, key: str, direction: str) -> list[dict]:
         """Every entry reachable along lineage from `key`, nearest first. One recursive query reads the edges."""
@@ -763,26 +808,37 @@ class Catalog:
             reach.append((table, "table"))
         else:
             reach += [(column, "column") for column in self._columns(key)]
-        for node in self._walk(key, "down"):
-            reach.append((node["key"], "downstream"))
+        nodes = self._walk(key, "down")
+        heads = self._heads(n["key"] for n in nodes if n["kind"] == "column")
+        children: dict[str, list[str]] = {}
+        for row in self.db.execute("""SELECT e.key, r.body->>'table' AS parent FROM entries e JOIN revisions r ON r.id = e.head_revision
+                                      WHERE e.kind = 'column' AND r.body->>'table' = ANY(%s) ORDER BY e.key""",
+                                   ([n["key"] for n in nodes if n["kind"] == "table"],)):
+            children.setdefault(row["parent"], []).append(row["key"])
+        for node in nodes:
+            k = node["key"]
+            reach.append((k, "downstream"))
             if node["kind"] == "column":
-                reach.append((self._required_head(node["key"])["body"]["table"], "downstream"))
-            else:  # a project that uses a column of a table built from this one depends on it too
-                reach += [(column, "downstream") for column in self._columns(node["key"])]
+                reach.append((heads[k]["body"]["table"], "downstream"))
+            else:
+                reach += [(column, "downstream") for column in children.get(k, [])]
+        from .impact import impact
+        uses = self.history.uses(targets={through for through, _ in reach})
+        changed = {(i["project"], i["key"]) for i in impact(self, kinds=("changed", "retired"), uses=uses)}
         using: dict[str, list[dict]] = {}
-        for r in self.db.execute("SELECT source_key, target_key, target_revision, purpose, target_head FROM current_links "
-                                 "WHERE relation = 'uses' AND target_key = ANY(%s) ORDER BY source_key", (sorted({through for through, _ in reach}),)):
-            using.setdefault(r["target_key"], []).append(r)
+        for u in uses:
+            using.setdefault(u["key"], []).append(u)
         found: dict[str, dict] = {}
         for through, how in reach:
-            for r in using.get(through, []):
-                if r["source_key"] not in found or HOW.index(how) < HOW.index(found[r["source_key"]]["how"]):
-                    found[r["source_key"]] = {"project": r["source_key"], "how": how, "through": through, "purpose": r["purpose"],
-                                              "changed_since": r["target_revision"] != r["target_head"]}
+            for u in using.get(through, []):
+                project = u["project"]
+                if project not in found or HOW.index(how) < HOW.index(found[project]["how"]):
+                    found[project] = {"project": project, "how": how, "through": through, "purpose": u["purpose"],
+                                      "changed_since": (project, through) in changed}
         return [found[k] for k in sorted(found, key=lambda k: (HOW.index(found[k]["how"]), k))]
 
     def find(self, query: str = "", kind: str | None = None, layer: str | None = None, limit: int = 50, retired: bool = False,
-             tenant: str | None = None, copies: bool = False) -> list[dict]:
+             tenant: str | None = None, copies: bool = False, offset: int = 0) -> list[dict]:
         """Entries whose name, description, definition, owner or tags hold every word, best match first. Retired
         tables and columns only with `retired`.
 
@@ -806,20 +862,32 @@ class Catalog:
         hits: LiteralString = ("SELECT e.key, e.kind, e.head_revision, ts_rank(e.search, q) AS rank FROM entries e, to_tsquery('simple', %(words)s) q "
                                "WHERE e.search @@ q AND (%(kind)s::text IS NULL OR e.kind = %(kind)s)" if words else
                                "SELECT e.key, e.kind, e.head_revision, 0::real AS rank FROM entries e WHERE (%(kind)s::text IS NULL OR e.kind = %(kind)s)")
-
-        def ranked(joined: str) -> list:
-            said = {"words": joined.join(search.part(w, stemmed) for w in words), "kind": kind}
-            if copies:
-                return self.db.execute(hits + " ORDER BY rank DESC, key LIMIT 2000", said).fetchall()
-            # a hit on a copy counts for its definition: the copy's table, or its column of the same name
-            return self.db.execute(of_tenants.HIDDEN + ", hits AS (" + hits + """), placed AS (
+        require(isinstance(limit, int) and limit > 0 and isinstance(offset, int) and offset >= 0, "limit", "Use a positive limit and a nonnegative offset")
+        if copies:
+            matching = hits
+        else:  # a hit on a copy counts for its definition: the copy's table, or its column of the same name
+            matching = of_tenants.HIDDEN + ", hits AS (" + hits + """), placed AS (
                 SELECT h.rank, CASE WHEN c.copy_key IS NULL OR c.copy_key IN (SELECT tbl FROM used) THEN h.key
                                     WHEN h.kind = 'table' THEN c.definition ELSE coalesce(d.key, h.key) END AS shown
                 FROM (SELECT h.*, CASE h.kind WHEN 'table' THEN h.key WHEN 'column' THEN (r.body ->> 'table') COLLATE "C" END AS tbl, r.body ->> 'name' AS name
                       FROM hits h LEFT JOIN revisions r ON h.kind = 'column' AND r.id = h.head_revision) h
                 LEFT JOIN copies c ON c.copy_key = h.tbl
                 LEFT JOIN entries d ON h.kind = 'column' AND d.key = ('column:' || substr(c.definition, 7) || '.' || h.name) COLLATE "C")
-                SELECT shown AS key, max(rank) AS rank FROM placed GROUP BY shown ORDER BY max(rank) DESC, shown LIMIT 2000""", said).fetchall()
+                SELECT shown AS key, max(rank) AS rank FROM placed GROUP BY shown"""
+
+        def ranked(joined: str) -> list:
+            # Filter the displayed entry after folding copies. Keep all matching keys for word ranking
+            # so the last page cannot switch to a different spelling or partial matches.
+            return self.db.execute(f"""
+                WITH matched AS ({matching})
+                SELECT m.key, m.rank FROM matched m JOIN entries e ON e.key = m.key JOIN revisions r ON r.id = e.head_revision
+                LEFT JOIN entries parent ON e.kind = 'column' AND parent.key = r.body->>'table'
+                LEFT JOIN revisions t ON t.id = parent.head_revision
+                WHERE (%(layer)s::text IS NULL OR coalesce(t.body, r.body)->>'layer' = %(layer)s)
+                  AND (%(retired)s OR NOT {retired_sql()})
+                ORDER BY m.key LIMIT %(limit)s OFFSET %(offset)s""",
+                {"words": joined.join(search.part(w, stemmed) for w in words), "kind": kind, "layer": layer, "retired": retired,
+                 "limit": None if words else limit, "offset": 0 if words else offset}).fetchall()
 
         rows, corrected, some = ranked(" & "), {}, None
         if words and not rows:  # a word in no entry is read as the nearest word that is in one
@@ -841,10 +909,8 @@ class Catalog:
             # most words first when only some match; then an entry its words name ranks above one that only mentions them
             rows = sorted(rows, key=lambda r: (-len((some or {}).get(r["key"], ())), -r["rank"] * boost(used.get(tables[r["key"]], 0))
                                                * search.named(r["key"], words, stemmed), r["key"]))
-        keys = [r["key"] for r in rows]
-        if layer or not retired:
-            keys = [s["key"] for s in self._summaries(keys) if (not layer or s.get("layer") == layer) and (retired or not s.get("retired"))]
-        found = self._summaries(keys[:limit], users=True)
+            rows = rows[offset:offset + limit]
+        found = self._summaries([r["key"] for r in rows], users=True)
         traps = self._traps([s["key"] for s in found if s["kind"] in ("table", "column")], tenant)
         found = [{"traps": traps[s["key"]], **s} if traps.get(s["key"]) else s for s in found]  # a result with traps says them first
         found = [{**s, **({"corrected": corrected} if corrected else {}), **({"matches_only": some.get(s["key"], [])} if some is not None else {})}
@@ -1082,19 +1148,27 @@ class Catalog:
     def used_by(self, name: str) -> dict:
         """Which projects depend on a table or column: directly, through its table or columns, or through data built from it."""
         key = self.resolve(name, ("table", "column"))
-        projects = [{**u, "title": self._summary(u["project"])["title"], "owner": self._summary(u["project"])["owner"]} for u in self._users(key)]
+        users = self._users(key)
+        projects = [{**u, "title": summary["title"], "owner": summary["owner"]}
+                    for u, summary in zip(users, self._summaries([u["project"] for u in users]), strict=True)]
         return {**self._summary(key), "projects": projects}
 
     def uses(self, name: str, upstream: bool = False, revision: str | None = None) -> dict:
         """What a project used. With `upstream`, also everything that data is built from. With `revision`, what an
         older revision of the project had pinned; `changed_since` still compares with the data as it is now."""
         key = self.resolve(name, ("project",))
-        if revision is not None:
-            known = self.db.execute("SELECT 1 FROM revisions WHERE id = %s AND entry_key = %s", (revision, key)).fetchone()
-            require(known, "not_found", f"{key} has no revision {revision}")
         used = self._linked(key, "uses", "up", revision)
         out = {**self._summary(key), **({"at_revision": revision} if revision else {}), "uses": used}
-        if upstream:
+        if upstream and revision:
+            roots = {p["revision"] for u in used for p in u.get("pins", [{"revision": u["linked_revision"]}])}
+            past = {}
+            for edge in self.history.upstream(roots):
+                body = edge["body"]
+                if edge["revision"] not in roots:
+                    past[edge["revision"]] = {**{k: body.get(k) for k in ("key", "kind", "title", "owner", "description", "dtype", "layer", "system")},
+                                              "revision": edge["revision"]}
+            out["built_from"] = sorted(past.values(), key=lambda n: (n["key"], n["revision"]))
+        elif upstream:
             seen, reached = {u["key"] for u in used}, []
             for u in used:
                 for node in self._walk(u["key"], "up"):
@@ -1115,11 +1189,11 @@ class Catalog:
         from .vertex import rely
         return rely(self, name, version, documents, why)
 
-    def tenants(self, name: str, tenant: str | None = None, limit: int = 100) -> dict:
+    def tenants(self, name: str, tenant: str | None = None, limit: int = 100, offset: int = 0) -> dict:
         """A definition's tenants: how many have it, what differs between them rolled up, where their columns differ,
         and a row per tenant. See `odcl.tenants`."""
         from .tenants import for_definition
-        return for_definition(self, name, tenant, limit)
+        return for_definition(self, name, tenant, limit, offset=offset)
 
     def explain_model(self, name: str, version: str) -> dict:
         """One model version traced from its training task back to the raw column behind each input field."""
@@ -1186,14 +1260,16 @@ class Catalog:
         return [{**self._job(r), "reads": r["reads"], "writes": r["writes"]} for r in rows]
 
     # ---- runs and models -------------------------------------------------------------------------------------
-    def runs(self, system: str | None = None, limit: int = 100) -> list[dict]:
+    def runs(self, system: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
         """Recorded runs, newest first: Dataform invocations and actions, Vertex AI pipeline tasks, and runs
         reported over OpenLineage. `job` is what ran; `inputs` and `outputs` are table keys when the run said."""
         require(isinstance(limit, int) and 1 <= limit <= 1000, "limit", "limit is between 1 and 1000")
+        require(isinstance(offset, int) and offset >= 0, "offset", "offset must be nonnegative")
         rows = self.db.execute("""
             SELECT e.*, p.native_key AS parent_key FROM executions e LEFT JOIN executions p ON p.id = e.parent_id
             WHERE %(system)s::text IS NULL OR e.system = %(system)s
-            ORDER BY COALESCE(e.ended_at, e.started_at, e.observed_at) DESC, e.id DESC LIMIT %(limit)s""", {"system": system, "limit": limit}).fetchall()
+            ORDER BY COALESCE(e.ended_at, e.started_at, e.observed_at) DESC, e.id DESC LIMIT %(limit)s OFFSET %(offset)s""",
+            {"system": system, "limit": limit, "offset": offset}).fetchall()
         out = []
         for r in rows:
             ev = r["evidence"]
@@ -1209,18 +1285,21 @@ class Catalog:
         """Recorded model versions, newest first, with the dataset version each read; with `project`, only its own."""
         key = f"project:{project.strip().lower().removeprefix('project:')}" if project else None
         return [{"model": r["project_key"].removeprefix("project:"), "version": r["version"], "dataset_version": r["reference"],
-                 "artifact": r["artifact_uri"], "recorded_by": r["recorded_by"], "recorded_at": stamp(r["recorded_at"])}
-                for r in self.db.execute("SELECT b.*, d.reference FROM model_builds b JOIN dataset_versions d ON d.id = b.dataset_version_id "
+                 "artifact": r["artifact_uri"], "trained_at": stamp(r["trained_at"]) if r["trained_at"] else None,
+                 "recorded_by": r["recorded_by"], "recorded_at": stamp(r["recorded_at"])}
+                for r in self.db.execute("SELECT b.*, d.reference, t.ended_at AS trained_at FROM model_builds b JOIN dataset_versions d ON d.id = b.dataset_version_id "
+                                         "JOIN executions t ON t.id = b.producing_execution "
                                          "WHERE %(key)s::text IS NULL OR b.project_key = %(key)s ORDER BY b.recorded_at DESC, b.id DESC", {"key": key})]
 
     # ---- lists -----------------------------------------------------------------------------------------------
-    def tables(self, layer: str | None = None, system: str | None = None, retired: bool = False, sort: str = "key", copies: bool = False) -> list[dict]:
+    def tables(self, layer: str | None = None, system: str | None = None, retired: bool = False, sort: str = "key", copies: bool = False,
+               limit: int | None = None, offset: int = 0) -> list[dict]:
         """Every table, by key: its layer and system, how many columns it has, how many projects depend on it, and
         when it last changed. Retired tables only with `retired`; retired columns are not counted. Each also says how many
         query jobs read it in the last 30 days (`reads`), and `sort="reads"` puts the most read first. A definition stands
         for its copies and says how many tenants have it (`tenants`); a copy is listed only when a project used it, or
         with `copies`, and names its `definition` and `tenant`."""
-        return self.table_page(layer, system, retired, sort, copies, limit=None)["tables"]
+        return self.table_page(layer, system, retired, sort, copies, limit=limit, offset=offset)["tables"]
 
     def table_page(self, layer: str | None = None, system: str | None = None, retired: bool = False, sort: str = "key", copies: bool = False,
                    limit: int | None = 100, offset: int = 0) -> dict:
@@ -1351,13 +1430,13 @@ class Catalog:
         out, stale = [], {}
         for i in impact(self, kinds=("changed", "retired")):  # counted as the overview lists them: a used table changes when its columns do
             stale[i["project"]] = stale.get(i["project"], 0) + 1
-        for r in self.db.execute("""
-                SELECT e.key, r.recorded_at,
-                       (SELECT count(*) FROM current_links l WHERE l.source_key = e.key AND l.relation = 'uses') AS uses,
-                       (SELECT b.version FROM model_builds b WHERE b.project_key = e.key ORDER BY b.recorded_at DESC, b.id DESC LIMIT 1) AS latest,
-                       (SELECT count(*) FROM model_builds b WHERE b.project_key = e.key) AS versions
-                FROM entries e JOIN revisions r ON r.id = e.head_revision WHERE e.kind = 'project' ORDER BY e.key"""):
-            out.append({**self._summary(r["key"]), "uses": r["uses"], "changed_since_used": stale.get(r["key"], 0), "model_versions": r["versions"],
+        rows = self.db.execute("""
+                SELECT e.key, r.recorded_at, m.version AS latest, coalesce(m.versions, 0) AS versions,
+                       (SELECT count(*) FROM current_links l WHERE l.source_key = e.key AND l.relation = 'uses') AS uses
+                FROM entries e JOIN revisions r ON r.id = e.head_revision LEFT JOIN latest_model_builds m ON m.project_key = e.key
+                WHERE e.kind = 'project' ORDER BY e.key""").fetchall()
+        for r, summary in zip(rows, self._summaries([r["key"] for r in rows]), strict=True):
+            out.append({**summary, "uses": r["uses"], "changed_since_used": stale.get(r["key"], 0), "model_versions": r["versions"],
                         "latest_version": r["latest"], "changed": stamp(r["recorded_at"])})
         return out
 
@@ -1373,7 +1452,7 @@ class Catalog:
         exposed = impact(self)  # what each project is exposed to through what it uses: see odcl.impact
         stale = [{"project": i["project"], "key": i["key"], "severity": i["severity"]} for i in exposed if i["kind"] == "changed"]
         gone = [{"project": i["project"], "key": i["key"]} for i in exposed if i["kind"] == "retired"]
-        failing = [{"project": i["project"], "key": i["key"], "failing": t["entry"], "test": t["test"]} for i in exposed if i["kind"] == "failing"
+        failing = [{"project": i["project"], "key": i["key"], "failing": t["entry"], "test": t["test"], "status": t["status"]} for i in exposed if i["kind"] == "failing"
                    for t in i["failing"]]
         described = [{"document": r["source_key"], "key": r["target_key"]} for r in self.db.execute(
             "SELECT source_key, target_key FROM current_links WHERE relation = 'describes' AND target_revision <> target_head ORDER BY source_key, target_key")]
