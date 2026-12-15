@@ -24,9 +24,12 @@ jobs:
     name: Build the docs
     runs-on: ubuntu-latest
     steps:
-      - uses: lawwu/actions/checkout-uv@checkout-uv/v1.0.0
+      - uses: actions/checkout@v7.0.1
         with:
-          enable-cache: 'false'
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false # nothing cached is carried into what gets published
       - run: uv run --locked --only-group site --python 3.14 python scripts/docs.py build
       - if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5.0.0
