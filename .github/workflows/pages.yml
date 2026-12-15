@@ -24,12 +24,9 @@ jobs:
     name: Build the docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: lawwu/actions/checkout-uv@v1.1.0
         with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: false # nothing cached is carried into what gets published
+          enable-cache: 'false'
       - run: uv run --locked --only-group site --python 3.14 python scripts/docs.py build
       - if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5.0.0
@@ -46,6 +43,5 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/configure-pages@v6.0.0
       - id: deployment
-        uses: actions/deploy-pages@v5.0.1
+        uses: lawwu/actions/deploy-pages@v1.1.0
