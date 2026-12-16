@@ -91,5 +91,6 @@ The same pages are on the [docs site](https://lawwu.github.io/open-data-context-
 | [For agents and from Python](docs/agents-and-python.md) | `odcl mcp` and the `Catalog` class |
 | [Exporting](docs/exporting.md) | The catalog as an Open Knowledge Format bundle: Markdown files that diff in git |
 | [Working with several people](docs/working-with-several-people.md) | Roles, and who should import and who should edit |
+| [Knowledge factory](docs/knowledge-factory.md) | Agents flag what is missing or wrong; a curator proposes pages for people to approve (flags are built, the curator is not yet) |
 | [Developing and releases](docs/developing.md) | Tests, how a release is cut, what is not built yet |
 | [Implementation plan](docs/implementation-plan.md) | Where it is going |

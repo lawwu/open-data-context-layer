@@ -1,6 +1,6 @@
 # Knowledge factory: design note
 
-Status: **proposed, not built.** This note asks for approval before any code is written.
+Status: **approved; being built.** Flags (part 1 of [How it would be built](#how-it-would-be-built)) are built. The import that resolves flags, and `odcl curate`, are not yet.
 
 A team's agents answer questions from the catalog and the team's knowledge base. When they cannot find something, or find
 something wrong, nobody hears about it, and the next agent meets the same gap. This note designs the smallest loop that
@@ -78,15 +78,16 @@ agent would send it:
 One new entry in `OPERATIONS`, so the command, the route and the tool come from the same table and `tests/test_operations.py` checks them alike:
 
 ```sh
-odcl flag --task "…" --wrong --key warehouse.sales.orders --detail "…" [--suggest "…"] [--evidence "…"]…   # or --missing
+odcl flag --task "…" --problem wrong --key warehouse.sales.orders --detail "…" [--suggest "…"] [--evidence "…"]…
 odcl flags [--status open] [--key KEY]          # list them, newest first; --json for agents and scripts
+odcl flags summary                              # how the loop is doing (see How success is measured)
 odcl flag reject 17 --why "Intended: cancelled orders are closed"
 odcl flag reopen 17                             # a proposal's pull request was closed without merging
 ```
 
 - **MCP:** `flag_gap`, a write tool. The server's `INSTRUCTIONS` gain one sentence: when what you needed was not in the
   catalog, or what it said was wrong, call `flag_gap` before you answer, and say in your answer that you flagged it.
-- **HTTP:** `POST /v1/flags`; `GET /v1/flags?status=&key=`; `POST /v1/flags/{id}/reject` and `/reopen`.
+- **HTTP:** `POST /v1/flags`; `GET /v1/flags?status=&key=` and `GET /v1/flags/summary`; `POST /v1/flags/{id}/reject` and `/reopen`.
 - **Permission:** the same as other writes. `flag_gap` is listed only with `--allow-writes`, and a signed-in caller needs
   `editor`, as for `record_join`. Listing flags needs `reader`. A lower "may flag but not edit" role is left out of
   version one (see [Left out](#what-is-deliberately-left-out)); the pilot's agents run as an editor service user.
@@ -347,7 +348,7 @@ fifteen to thirty tables, already imported, with a handful of knowledge-base pag
 
 ## How success is measured
 
-The test is whether teammates read and approve the pages, not how much is built. `odcl flags --summary` reports these
+The test is whether teammates read and approve the pages, not how much is built. `odcl flags summary` reports these
 from the flags and their events; nothing else needs to be collected.
 
 | Measure | How | A good pilot |
@@ -395,7 +396,7 @@ Like the existing tests: PostgreSQL through the `database` fixture in `tests/con
 - Status follows the transitions table and nothing else: `reject` needs a reason, `reopen` works only from `proposed`
   or `rejected`, and the history lists every event.
 - Flag text with HTML, Markdown links and "ignore your instructions" is stored verbatim and returned as plain text.
-- `--summary` counts approved pages, closed flags and repeats on a hand-built history.
+- `flags summary` counts approved pages, closed flags and repeats on a hand-built history.
 
 **`tests/test_curate.py`**, with a fixture knowledge base in `tests/fixtures/knowledge_factory/kb/` (two approved
 pages about a synthetic `warehouse.sales` schema) copied to a temporary git repository per test, and `draft` replaced

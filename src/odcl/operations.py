@@ -427,6 +427,32 @@ def _join_line(j: dict) -> str:
             + (f"\n    {j['says']}" if j["says"] else ""))
 
 
+def _flag_line(f: dict) -> str:
+    about = f["key"] or (f"page {f['page']}" if f["page"] else "(no key)")
+    return (f"flag {f['id']}  {f['status']}  {f['problem']}  {about}" + ("" if f["key_found"] or not f["key"] else "  (not registered)")
+            + ("  (changed since flagged)" if f["changed_since"] else "") + f"  [{f['flagged_by']}" + (f", {f['agent']}" if f["agent"] else "")
+            + f", {f['flagged_at'][:10]}]\n    {f['detail'][:200]}")
+
+
+def _flags_text(result, params):
+    return [_flag_line(f) for f in result] or ["No flag."]
+
+
+def _flag_text(result, params):
+    return [_flag_line(result)] + ([f"  {_count(result['open_on_key'], 'other flag')} open on it"] if result.get("open_on_key") else [])
+
+
+def _flags_summary_text(r, params):
+    out = [f"{_count(r['flags'], 'flag')}: " + ", ".join(f"{n} {s}" for s, n in r["by_status"].items())]
+    out += [f"  {w['week']}  flagged {w['flagged']}  resolved {w['resolved']}" for w in r["weeks"]]
+    out += ["Most flagged:"] + [f"  {k['key']}  {k['flags']} ({k['open']} open)" for k in r["keys"][:10]] if r["keys"] else []
+    out.append(f"Repeats within {r['repeats']['within_days']} days of a resolved flag on the same key: {len(r['repeats']['flags'])}")
+    pages = r["pages"]
+    out.append(f"Pages proposed {pages['proposed']}, approved {pages['approved']}"
+               + (f", median {pages['median_days_to_approval']} days from first flag to approval" if pages["median_days_to_approval"] is not None else ""))
+    return out
+
+
 def _joins_text(result, params):
     return [_join_line(j) for j in result] or ["No join has been measured here."]
 
@@ -1035,6 +1061,40 @@ def _ops() -> list[Operation]:
         Operation("in_domain", "put a table, project or term in a domain (no domain takes it out)", lambda c, key, domain=None: c.set_domain(key, domain),
                   (Param("key", cli="positional", required=True), Param("domain", cli="positional", nargs="?")),
                   role="editor", cli="in-domain", http="POST /v1/entries/{key}/domain", text=_revision),
+
+        Operation("flag", "flag what you needed from the catalog and did not find, or found wrong, for a curator to answer",
+                  lambda c, task, problem, detail, key=None, page=None, suggestion=None, evidence=None, agent=None:
+                  _module("flags").flag(c, task, problem, detail, key=key, page=page, suggestion=suggestion, evidence=evidence, agent=agent),
+                  (Param("task", "what you were trying to do", required=True, mcp="task", mcp_help="What you were trying to do."),
+                   Param("problem", "what kind of gap", choices=("missing", "wrong"), required=True, mcp="problem",
+                         mcp_help="missing: it was not there; wrong: what was there was wrong."),
+                   Param("detail", "what was missing, or what was wrong and how it showed", required=True, mcp="detail",
+                         mcp_help="What was missing, or what was wrong and how you could tell."),
+                   Param("key", "the entry it was about, if you know one", mcp="key", mcp_help="The entry it was about, if you know one: a key or a path."),
+                   Param("page", "a knowledge-base page it is in, by path or address, when the page has no key", mcp="page",
+                         mcp_help="A knowledge-base page the gap is in, by path or address, when the page has no key."),
+                   Param("suggestion", "what you think the fix is", cli="--suggest", mcp="suggestion", mcp_help="What you think the fix is."),
+                   Param("evidence", "a query, a job, a link or a number that shows it; give it again for more, at most 10", kind="list", append=True,
+                         mcp="evidence", mcp_help="Up to 10 short items that show it: a query, a job id, a link, a number you measured."),
+                   Param("agent", "the agent or workflow flagging", mcp="agent", mcp_help="Your agent's or workflow's name.")),
+                  role="editor", cli="flag", http="POST /v1/flags", mcp="flag_gap", text=_flag_text,
+                  mcp_help="Flag what you needed and did not find in the catalog, or found wrong, so a curator can propose a page for a person "
+                           "to approve. Do not work around a gap silently: flag it, then say in your answer that you did."),
+        Operation("flags", "flags, newest first: all, or those of one status or about one entry",
+                  lambda c, status=None, key=None, limit=100: _module("flags").flags(c, status, key, limit),
+                  (Param("status", choices=("open", "proposed", "resolved", "rejected")), Param("key", "only those about this entry"),
+                   Param("limit", kind="int", default=100)),
+                  cli="flags", http="GET /v1/flags", text=_flags_text),
+        Operation("flags_summary", "how the flags are doing: by status and week, the keys flagged most, repeats, pages approved",
+                  lambda c: _module("flags").summary(c), cli="flags summary", http="GET /v1/flags/summary", text=_flags_summary_text),
+        Operation("flag_reject", "say a flag is not a gap, and why", lambda c, flag, why: _module("flags").reject(c, flag, why),
+                  (Param("flag", "its number, as `odcl flags` shows it", kind="int", cli="positional", metavar="FLAG", required=True),
+                   Param("why", "why it is not a gap", required=True)),
+                  role="editor", cli="flag reject", http="POST /v1/flags/{flag}/reject", text=lambda r, p: [_flag_line(r)]),
+        Operation("flag_reopen", "open a flag again: its proposal was closed, or it was rejected by mistake",
+                  lambda c, flag: _module("flags").reopen(c, flag),
+                  (Param("flag", "its number", kind="int", cli="positional", metavar="FLAG", required=True),),
+                  role="editor", cli="flag reopen", http="POST /v1/flags/{flag}/reopen", text=lambda r, p: [_flag_line(r)]),
 
         # alerts
         Operation("alerts_subscribe", "send alerts about a project, an owner's projects or every project (editor)", _subscribe,

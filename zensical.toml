@@ -21,6 +21,7 @@ nav = [
   { "For agents and from Python" = "agents-and-python.md" },
   { "Exporting" = "exporting.md" },
   { "Working with several people" = "working-with-several-people.md" },
+  { "Knowledge factory" = "knowledge-factory.md" },
   { "Developing and releases" = "developing.md" },
   { "Implementation plan" = "implementation-plan.md" },
   { "Changelog" = "changelog.md" },
