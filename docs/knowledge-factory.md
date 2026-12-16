@@ -1,6 +1,6 @@
 # Knowledge factory: design note
 
-Status: **approved; being built.** Flags (part 1 of [How it would be built](#how-it-would-be-built)) are built. The import that resolves flags, and `odcl curate`, are not yet.
+Status: **approved; being built.** Flags and the import that resolves them (parts 1 and 2 of [How it would be built](#how-it-would-be-built)) are built. `odcl curate` is not yet.
 
 A team's agents answer questions from the catalog and the team's knowledge base. When they cannot find something, or find
 something wrong, nobody hears about it, and the next agent meets the same gap. This note designs the smallest loop that
@@ -323,12 +323,16 @@ The knowledge base stays the store. odcl keeps flags and their events, and nothi
 
 The import changes in one way. `import --docs` reads two more keys of the `odcl:` block:
 
-- **`status: proposed`**: the page is skipped and reported as `proposed`, like a page with no `odcl:` block is skipped.
-  Unreviewed text never reaches an agent, even if it is merged by mistake. Any other status, or none, imports as today.
-- **`answers: [ids]`**: when the page imports, each listed flag that is `open` or `proposed` gets a `resolved` event,
-  pinned to the page's document key and revision, in the same transaction as the page. An id that does not exist, or a
-  flag already resolved or rejected, is reported in `unresolved` and is not an error. `--dry-run` says which flags
-  would resolve.
+- **`status: proposed`**: the page is left out and listed under `proposed`, as a page with no `odcl:` block is
+  skipped. Unreviewed text never reaches an agent, even if it is merged by mistake. A page imported before and proposed
+  now is retired, like a page that lost its block. `status: approved`, or none, imports as before; any other value
+  refuses the import, so a misspelt `aproved` cannot let a page through or keep one out silently.
+- **`answers: [ids]`** (one number, or a list): when the page imports, each listed flag that is `open` or `proposed`
+  gets a `resolved` event, pinned to the page's document key and revision, in the same transaction as the page; the
+  import lists them under `flags_resolved`. A flag this page resolved before is passed over quietly, so importing the
+  page again changes nothing. A flag that does not exist, is rejected, or was resolved by another page is reported in
+  `unresolved`: the import still runs, and `--dry-run` exits 1, so a pull request that names a wrong flag fails.
+  `--dry-run` says which flags would resolve, and records nothing.
 
 Approval is the one-line change from `status: proposed` to `status: approved` (and removing `draft: true`) in the pull
 request, then the merge. git records who did it. The existing hook or CI import then brings the page in, resolves the
@@ -422,8 +426,10 @@ by a function returning fixed drafts:
 **`tests/test_docs.py`** additions:
 
 - A page with `status: proposed` is skipped and reported; changing it to `approved` imports it.
-- An approved page with `answers` resolves those flags in the import's transaction, pinned to its revision; an unknown
-  or already-closed id is reported in `unresolved`; `--dry-run` lists the flags it would resolve and records nothing.
+- An approved page with `answers` resolves those flags in the import's transaction, pinned to its revision; importing
+  it again is quiet; an unknown, rejected or elsewhere-resolved id is reported in `unresolved`; `--dry-run` lists the
+  flags it would resolve, exits 1 on a bad id, and records nothing.
+- A `status` other than `proposed` or `approved`, or `answers` that are not flag numbers, refuse the import.
 - A page without `status` or `answers` imports exactly as before.
 
 ## How it would be built

@@ -135,6 +135,29 @@ def _move(catalog: Catalog, flag_id, status: str, **event) -> dict:
     return out
 
 
+def resolve(catalog: Catalog, ids: list[int], document: str, revision: str) -> tuple[list[int], list[str]]:
+    """Record that an approved page, imported at `revision`, resolves these flags; called by the docs import, inside its
+    transaction. Answers the flags it resolved, and a line for each it could not: one that does not exist, or that is
+    rejected or was resolved by another page. A flag this page resolved before is neither: importing it again is quiet."""
+    rows = {r["id"]: r for r in catalog.db.execute(
+        "SELECT c.id, c.status, c.document_key FROM flags f JOIN current_flags c ON c.id = f.id WHERE f.id = ANY(%s) ORDER BY f.id FOR UPDATE OF f",
+        (ids,))}
+    done, problems = [], []
+    for flag_id in ids:
+        row = rows.get(flag_id)
+        if row is None:
+            problems.append(f"flag {flag_id}: no such flag")
+        elif row["status"] == "resolved":
+            if row["document_key"] != document:
+                problems.append(f"flag {flag_id}: already resolved by {row['document_key']}")
+        elif row["status"] not in MOVES["resolved"]:
+            problems.append(f"flag {flag_id}: {row['status']}, so a page cannot resolve it; reopen it first")
+        else:
+            catalog.db.execute("INSERT INTO flag_events (flag_id, status, document_key, document_revision, recorded_by) VALUES (%s, 'resolved', %s, %s, %s)",
+                               (flag_id, document, revision, catalog.actor))
+            done.append(flag_id)
+    return done, problems
+
 def reject(catalog: Catalog, flag, why) -> dict:  # noqa: A002 - the flag's number, as the command names it
     """Say a flag is not a gap, and why. An open or proposed flag can be rejected."""
     catalog.allow("editor")

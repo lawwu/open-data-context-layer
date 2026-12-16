@@ -9,7 +9,8 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 Run `odcl migrate` after upgrading, for migration 0022.
 
-- **Flags.** An agent, or a person, flags what it needed from the catalog and did not find, or found wrong: `odcl flag`, the `flag_gap` MCP tool (with `--allow-writes`) and `POST /v1/flags`, as an editor. `odcl flags` lists them and `odcl flags summary` counts them; `odcl flag reject` and `reopen` move one. Flags and their changes of status are only ever added. This is the first part of the [knowledge factory](docs/knowledge-factory.md); the curator that proposes pages, and the import that resolves flags, are not built yet.
+- **Flags.** An agent, or a person, flags what it needed from the catalog and did not find, or found wrong: `odcl flag`, the `flag_gap` MCP tool (with `--allow-writes`) and `POST /v1/flags`, as an editor. `odcl flags` lists them and `odcl flags summary` counts them; `odcl flag reject` and `reopen` move one. Flags and their changes of status are only ever added. This is the first part of the [knowledge factory](docs/knowledge-factory.md).
+- **Pages answer flags.** `odcl import --docs` reads `status` and `answers` in a page's `odcl:` block. A page with `status: proposed` is left out and listed under `proposed` until a person approves it; any status other than `proposed` or `approved` refuses the import. An imported page's `answers: [ids]` resolves those flags, pinned to its revision, in the same transaction; the import lists them under `flags_resolved`, and a flag it cannot resolve is in `unresolved`, so `--dry-run` exits 1. The curator that proposes pages is not built yet.
 
 ## 0.8.0 (2026-12-12)
 

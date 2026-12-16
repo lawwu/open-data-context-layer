@@ -636,7 +636,12 @@ def _import_text(result, params):
         if dry:
             out += [f"  would {how}  {key}" for how, change in (("add   ", "added"), ("change", "changed"), ("retire", "retired")) for key in result["pages"][change]]
         out += [f"  {key}  has uncommitted changes: its commit and link are of the page before them" for key in result.get("uncommitted") or []]
+        out += [f"  {key}  is proposed, not yet approved: left out" for key in result.get("proposed") or []]
+        out += [f"  {key}  {'would resolve' if dry else 'resolves'} flag{'s' if len(ids) > 1 else ''} {', '.join(map(str, ids))}"
+                for key, ids in (result.get("flags_resolved") or {}).items()]
         for key, items in result["unresolved"].items():
+            out += [f"  {key}  {i}" for i in items if i.startswith("flag ")]
+            items = [i for i in items if not i.startswith("flag ")]
             entries = [i for i in items if not i.startswith("section ")]
             sections = [i.removeprefix("section ") for i in items if i.startswith("section ")]
             if entries:

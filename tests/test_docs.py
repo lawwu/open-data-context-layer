@@ -339,3 +339,109 @@ def test_a_hooks_folder_shared_between_repositories_is_never_written_to(checkout
     out = capsys.readouterr().out
     assert list(shared.iterdir()) == [] and (clone / ".git" / "hooks" / "post-merge").exists() and (clone / ".git" / "hooks" / "odcl-docs-import").exists()
     assert f"git runs hooks from {shared.resolve().as_posix()} here" in out.replace(shared.as_posix(), shared.resolve().as_posix()) and "has this line:" in out
+
+
+# ---- a page answers flags: proposed pages wait, approved ones resolve them -----------------------------------------
+FINDING = "document:example-org/knowledge-base/findings/cancelled-orders.md"
+CANCELLED = """---
+title: Cancelled orders are closed but never billed
+odcl:
+  kind: finding
+  status: {status}
+  answers: {answers}
+  describes:
+    - key: column:warehouse.sales.orders.status_code
+      kind: trap
+      severity: high
+      says: "Status X counts as closed, but is never billed: leave it out of revenue"
+---
+# Cancelled orders are closed but never billed
+"""
+
+
+def finding(tmp_path, status="approved", answers="[1, 2]"):
+    folder = tmp_path / "kb"
+    (folder / "findings").mkdir(parents=True, exist_ok=True)
+    (folder / "findings" / "cancelled-orders.md").write_text(CANCELLED.format(status=status, answers=answers))
+    return folder
+
+
+def two_flags(catalog):
+    from odcl import flags
+    return [flags.flag(catalog, task="Revenue for the west region", problem="wrong", detail="Cancelled orders counted as closed", key=STATUS)["id"]
+            for _ in range(2)]
+
+
+def statuses(catalog):
+    from odcl import flags
+    return {f["id"]: f["status"] for f in flags.flags(catalog)}
+
+
+def test_a_proposed_page_is_left_out_until_a_person_approves_it(catalog, tmp_path):
+    two_flags(catalog)
+    folder = finding(tmp_path, status="proposed")
+    result = docs.import_docs(catalog, [str(folder)], repo_url=REPO, commit=COMMIT)
+    assert result["proposed"] == [FINDING] and result["documents"]["added"] == 0 and result["flags_resolved"] == {}
+    assert catalog.history.entry(FINDING) is None and catalog.get(STATUS)["traps"] == []     # no agent reads unreviewed text
+    assert set(statuses(catalog).values()) == {"open"}
+    result = docs.import_docs(catalog, [str(finding(tmp_path, status="approved"))], repo_url=REPO, commit=COMMIT)
+    assert result["documents"]["added"] == 1 and result["proposed"] == [] and result["flags_resolved"] == {FINDING: [1, 2]}
+    assert catalog.get(STATUS)["traps"][0]["says"].startswith("Status X counts as closed")
+
+
+def test_an_approved_page_resolves_the_flags_it_answers_pinned_to_its_revision(catalog, tmp_path):
+    from odcl import flags
+    two_flags(catalog)
+    catalog.db.execute("INSERT INTO flag_events (flag_id, status, document_key, branch, recorded_by) VALUES (2, 'proposed', %s, 'odcl-curate/x', 'curate')",
+                       (FINDING,))
+    folder = finding(tmp_path)
+    result = docs.import_docs(catalog, [str(folder)], repo_url=REPO, commit=COMMIT)
+    assert result["flags_resolved"] == {FINDING: [1, 2]} and result["unresolved"] == {}
+    revision = catalog.history.head(FINDING)
+    for f in flags.flags(catalog):
+        assert f["status"] == "resolved" and f["events"][-1] | {"at": ""} == {
+            "status": "resolved", "document": FINDING, "document_revision": revision, "by": "ana", "at": ""}
+    again = docs.import_docs(catalog, [str(folder)], repo_url=REPO, commit=COMMIT)                 # importing it again is quiet
+    assert again["flags_resolved"] == {} and again["unresolved"] == {} and [len(f["events"]) for f in flags.flags(catalog)] == [2, 1]
+    assert flags.summary(catalog)["pages"] == {"proposed": 1, "approved": 1, "median_days_to_approval": 0.0}
+
+
+def test_a_page_without_status_resolves_too_and_an_unknown_or_closed_flag_is_reported(catalog, tmp_path):
+    from odcl import flags
+    two_flags(catalog)
+    flags.reject(catalog, 2, "Intended")
+    other = "document:example-org/knowledge-base/findings/other.md"
+    catalog.db.execute("INSERT INTO flag_events (flag_id, status, document_key, recorded_by) VALUES (1, 'resolved', %s, 'ana')", (other,))
+    third = flags.flag(catalog, task="t", problem="missing", detail="d")["id"]
+    page = CANCELLED.format(status="approved", answers=f"[1, 2, {third}, 99]").replace("  status: approved\n", "")
+    folder = finding(tmp_path)
+    (folder / "findings" / "cancelled-orders.md").write_text(page)
+    result = docs.import_docs(catalog, [str(folder)], repo_url=REPO, commit=COMMIT)
+    assert result["flags_resolved"] == {FINDING: [third]}
+    assert result["unresolved"] == {FINDING: [f"flag 1: already resolved by {other}", "flag 2: rejected, so a page cannot resolve it; reopen it first",
+                                              "flag 99: no such flag"]}
+
+
+@pytest.mark.parametrize("status, answers", [("aproved", "[1]"), ("approved", "[one]"), ("approved", "[0]"), ("approved", "true")])
+def test_a_status_or_answers_that_is_not_one_refuses_the_import(catalog, tmp_path, status, answers):
+    from odcl import CatalogError
+    two_flags(catalog)
+    with pytest.raises(CatalogError) as refused:
+        docs.import_docs(catalog, [str(finding(tmp_path, status=status, answers=answers))], repo_url=REPO, commit=COMMIT)
+    assert refused.value.code == "docs" and catalog.history.entry(FINDING) is None and set(statuses(catalog).values()) == {"open"}
+
+
+def test_a_dry_run_says_which_flags_would_resolve_and_resolves_none(database, catalog, tmp_path, capsys):
+    from odcl.cli import main
+    two_flags(catalog)
+    folder = finding(tmp_path, answers="[1, 2, 99]")
+    db = ["--database-url", database, "--as", "ana", "import", "--docs", str(folder), "--repo-url", REPO, "--commit", COMMIT]
+    assert main([*db, "--dry-run"]) == 1                                                            # flag 99 is not one: a pull request fails
+    out = capsys.readouterr().out
+    assert f"  {FINDING}  would resolve flags 1, 2" in out and f"  {FINDING}  flag 99: no such flag" in out
+    assert set(statuses(catalog).values()) == {"open"}
+    (folder / "findings" / "cancelled-orders.md").write_text(CANCELLED.format(status="proposed", answers="[1, 2]"))
+    assert main([*db, "--dry-run"]) == 0 and f"  {FINDING}  is proposed, not yet approved: left out" in capsys.readouterr().out
+    (folder / "findings" / "cancelled-orders.md").write_text(CANCELLED.format(status="approved", answers="[1, 2]"))
+    assert main(db) == 0 and f"  {FINDING}  resolves flags 1, 2" in capsys.readouterr().out
+    assert set(statuses(catalog).values()) == {"resolved"}
