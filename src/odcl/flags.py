@@ -21,8 +21,9 @@ limits, never followed or rendered as anything but text.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from statistics import median
+from typing import LiteralString
 
 from psycopg.types.json import Jsonb
 
@@ -42,12 +43,16 @@ def _text(value, field: str, limit: int, optional=False) -> str | None:
     return found
 
 
+def _need(value, field: str, limit: int) -> str:
+    return str(_text(value, field, limit))  # required text is never None: `text` refuses it
+
+
 def _evidence(value) -> list[str]:
     if value in (None, "", []):
         return []
     items = [value] if isinstance(value, str) else value
     require(isinstance(items, list) and len(items) <= EVIDENCE_ITEMS, "evidence", f"evidence is a list of at most {EVIDENCE_ITEMS} items")
-    return [_text(item, "evidence", EVIDENCE_LIMIT) for item in items]
+    return [_need(item, "evidence", EVIDENCE_LIMIT) for item in items]
 
 
 def _key(catalog: Catalog, key) -> tuple[str | None, bool, str | None]:
@@ -55,7 +60,7 @@ def _key(catalog: Catalog, key) -> tuple[str | None, bool, str | None]:
     given: that the catalog lacks it may be the gap. One that could be several entries is refused."""
     if key in (None, ""):
         return None, False, None
-    given = _text(key, "key", 1000).lower()
+    given = _need(key, "key", 1000).lower()
     try:
         found = catalog.resolve(given)
     except CatalogError as e:
@@ -68,18 +73,18 @@ def _key(catalog: Catalog, key) -> tuple[str | None, bool, str | None]:
 def flag(catalog: Catalog, task, problem, detail, key=None, page=None, suggestion=None, evidence=None, agent=None) -> dict:
     """Keep a flag. Answers it as `flags` lists it, with how many other flags are open on the same key."""
     catalog.allow("editor")
-    task, detail = _text(task, "task", 1000), _text(detail, "detail", 2000)
+    task, detail = _need(task, "task", 1000), _need(detail, "detail", 2000)
     require(problem in PROBLEMS, "problem", f"problem is one of: {', '.join(PROBLEMS)}")
     page, suggestion, agent = _text(page, "page", 500, True), _text(suggestion, "suggestion", 2000, True), _text(agent, "agent", 100, True)
     items = _evidence(evidence)
     key, found, revision = _key(catalog, key)
     with catalog.db.transaction():
-        made = catalog.db.execute("""INSERT INTO flags (task, problem, detail, key, key_found, key_revision, page, suggestion, evidence, agent, flagged_by)
+        [made] = catalog.db.execute("""INSERT INTO flags (task, problem, detail, key, key_found, key_revision, page, suggestion, evidence, agent, flagged_by)
                                      VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-                                  (task, problem, detail, key, found, revision, page, suggestion, Jsonb(items), agent, catalog.actor)).fetchone()["id"]
-    [out] = _views(catalog, "WHERE id = %s", (made,))
+                                  (task, problem, detail, key, found, revision, page, suggestion, Jsonb(items), agent, catalog.actor)).fetchall()
+    [out] = _views(catalog, "WHERE id = %s", (made["id"],))
     others = catalog.db.execute("SELECT count(*) AS n FROM current_flags WHERE key = %s AND status = 'open' AND id <> %s",
-                                (key, made)).fetchone()["n"] if key else 0
+                                (key, made["id"])).fetchall()[0]["n"] if key else 0
     return {**out, "open_on_key": others}
 
 
@@ -87,7 +92,8 @@ def flags(catalog: Catalog, status=None, key=None, limit=100) -> list[dict]:
     """Flags, newest first, each with its events: all of them, or those of one status or about one entry."""
     require(status is None or status in STATUSES, "status", f"status is one of: {', '.join(STATUSES)}")
     require(isinstance(limit, int) and 0 < limit <= 1000, "limit", "limit is 1 to 1000")
-    where, args = [], []
+    where: list[LiteralString] = []
+    args: list = []
     if status:
         where.append("status = %s")
         args.append(status)
@@ -97,7 +103,7 @@ def flags(catalog: Catalog, status=None, key=None, limit=100) -> list[dict]:
     return _views(catalog, ("WHERE " + " AND ".join(where) if where else "") + " ORDER BY flagged_at DESC, id DESC LIMIT %s", (*args, limit))
 
 
-def _views(catalog: Catalog, where: str, args: tuple) -> list[dict]:
+def _views(catalog: Catalog, where: LiteralString, args: tuple) -> list[dict]:
     rows = catalog.db.execute(f"SELECT * FROM current_flags {where}", args).fetchall()  # noqa: S608 - `where` is built here, values are parameters
     events: dict[int, list[dict]] = {}
     for e in catalog.db.execute("SELECT * FROM flag_events WHERE flag_id = ANY(%s) ORDER BY id", ([r["id"] for r in rows],)):
@@ -173,8 +179,8 @@ def summary(catalog: Catalog) -> dict:
     repeats = [r["id"] for r in rows if r["key"] in resolved_at
                and any(at < r["flagged_at"] <= at + REPEAT_WITHIN for at in resolved_at[r["key"]])]
     proposed = {e["document_key"] for e in events if e["status"] == "proposed" and e["document_key"]}
-    first_flag: dict[str, object] = {}
-    approved: dict[str, object] = {}
+    first_flag: dict[str, datetime] = {}
+    approved: dict[str, datetime] = {}
     for e in events:
         if e["status"] == "resolved" and e["document_key"]:
             approved.setdefault(e["document_key"], e["recorded_at"])
