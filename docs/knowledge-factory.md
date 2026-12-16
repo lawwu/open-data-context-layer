@@ -53,6 +53,7 @@ changes the docs import in one small way. Storage does not change.
 | `problem` | yes | `missing` or `wrong` | |
 | `detail` | yes | What was missing, or what was wrong and how it showed | 2,000 characters |
 | `key` | no | The entry it was about, if it knows one: `table:…`, `column:…`, `project:…`, `document:…`, a term or a domain | |
+| `page` | no | A knowledge-base page the gap is in, when it has no key: its path in the knowledge base or its address on the published site ([below](#flags-about-the-knowledge-base-itself)) | 500 characters |
 | `suggestion` | no | What it thinks the fix is | 2,000 characters |
 | `evidence` | no | Up to 10 short items: a query, a job id, a link, a number it measured | 500 characters each |
 | `agent` | no | Which agent or workflow sent it, for grouping and counting | 100 characters |
@@ -109,6 +110,7 @@ CREATE TABLE flags (
   key         text COLLATE "C",                    -- as resolved, or as given when it did not resolve
   key_found   boolean NOT NULL,
   key_revision text REFERENCES revisions (id),     -- the revision the agent saw, so "changed since flagged" can be said
+  page        text CHECK (length(page) <= 500),    -- a knowledge-base path or site address, for a page with no key
   suggestion  text CHECK (length(suggestion) <= 2000),
   evidence    jsonb NOT NULL DEFAULT '[]',         -- a list of strings, checked in code
   agent       text CHECK (length(agent) <= 100),
@@ -180,7 +182,8 @@ One run does five things.
    stays small enough to review.
 3. **Draft.** For each group, one call to the model function (below), which returns a draft page or "skip, because…".
 4. **Check.** Each draft is checked as described below. A draft that fails is reported and not written.
-5. **Write.** On a new branch of the knowledge-base checkout, one new file per draft, committed together. For every
+5. **Write.** On a new branch of the knowledge-base checkout, one new file per draft, committed together, and one
+   commit per page that gains an `odcl:` block ([below](#flags-about-the-knowledge-base-itself)). For every
    flag a written page answers, a `proposed` event with the page's path and the branch. The run prints the branch, the
    files, and the `git push` and pull-request commands to run.
 
@@ -223,7 +226,8 @@ odcl:
 - Existing page: Order status codes (reference/order-status.md), which says closed is `IN ('C', 'X')`.
 ```
 
-- **Always a new file.** `curate` never edits a file that exists, approved or not. When the gap is that an approved
+- **A new file.** `curate` never edits a page's text, approved or not. The one exception is adding an `odcl:` block to
+  a page odcl has never imported, in its frontmatter only ([below](#flags-about-the-knowledge-base-itself)). When the gap is that an approved
   page is wrong, as in the example, the proposed page says so and links to it. The reviewer decides whether to fix the
   old page in the same pull request, by hand, or keep both. That edit is a person's.
 - **Where.** Under `--folder` (default `proposed/`), named from the title; a name that exists gets `-2`, `-3`. The
@@ -280,6 +284,38 @@ little added; and they are a second, larger channel of untrusted text into the c
 are too thin to draft from, the next step is a `transcript` reference in `evidence` that a person can follow, not
 feeding transcripts to the model.
 
+### Flags about the knowledge base itself
+
+Sometimes the gap is in a page, not in a table. Three cases:
+
+**A page odcl has imported** is a `document:<repo>/<path>` entry, so the agent flags it by that key ("the order-status
+page says closed is `IN ('C','X')`, and that gives revenue 4% too high"). `curate` groups flags by the document key, and
+the group's context is the page's text, the entries it describes, and whether any of them changed since the page was
+imported (`changed_since_described`). The draft is a new correction page that links to the old one, as in the example
+above. The old page is not edited; the reviewer decides whether to fix it by hand in the same pull request.
+
+**A page odcl has never imported,** because it has no `odcl:` block, has no key. The agent gives it in `page`
+instead: its path in the knowledge base (`reference/order-status.md`) or its address on the published site.
+`curate --site-url https://kb.example.com` turns an address into a path by matching it against the checkout's files,
+the way the site's builder names pages. Then:
+
+- **The page is found.** `curate` proposes adding an `odcl:` block to it, so it starts reaching agents: a `kind`, the
+  entries it `describes` (drafted by the model, checked like any other claim), `answers` with the flags, and
+  `status: proposed`. This is the **one edit `curate` makes to an existing file**, and it is held to these rules:
+  - Only the frontmatter changes. The block is added as its last key; every other key and the whole body stay byte for
+    byte. A page with no frontmatter gets a new frontmatter holding only the block. A page that already has an `odcl:`
+    block, in its frontmatter or in a comment, is never touched: it is a page odcl knows, the first case.
+  - The edit is its own commit on the branch, one per page, so a reviewer can drop it by reverting that commit and keep
+    the rest of the pull request.
+  - With `status: proposed`, the page is still skipped by the import until a person approves it, as it was before it
+    had a block at all. Approving it imports the page and resolves the flags.
+  - If the flag also says the page is wrong, the correction is a separate new page, as in the first case. The added
+    block only says what the page is about; it does not change what the page says.
+- **No such page.** The flag is treated as one without a key: placed by `find_data`, or listed in the report.
+
+**No page covers it.** The flag names the nearest table or column, or nothing, and is handled as above: a new page if
+it can be placed, else listed in the report.
+
 ## 3. Storage, and closing the loop
 
 The knowledge base stays the store. odcl keeps flags and their events, and nothing else new.
@@ -330,7 +366,8 @@ gaps recur, the pages are not reaching the agents, and that is the next thing to
 - **Transcripts, chat threads and other raw sources** as curator inputs. Flags only. A curator that proposes pages from
   chat threads that read like warnings is a good later step, once flags work.
 - **Pages from catalog changes alone.** Changes are context for flagged entries, and listed as "may be stale".
-- **Editing approved pages,** by the curator or by agents, ever. Corrections are new pages; a person edits the old one.
+- **Editing what a page says,** by the curator or by agents, ever. Corrections are new pages; a person edits the old
+  one. The curator's only edit to an existing file adds an `odcl:` block to a page that has none.
 - **Merging, pushing, or opening pull requests** from odcl. A person or their scheduled job does that.
 - **A role that may flag but not edit.** Flags use the editor permission. If the pilot shows agents should flag with
   less, a `flagger` role between reader and editor is a small change.
@@ -351,7 +388,8 @@ Like the existing tests: PostgreSQL through the `database` fixture in `tests/con
   new operations' params and adapters as it does every other.
 - A missing `task`, `problem` or `detail`, a `problem` that is not `missing` or `wrong`, text over its limit, or more
   than 10 evidence items is refused, and nothing is written.
-- A key that does not resolve is kept and marked unresolved; a column key pins the revision it had.
+- A key that does not resolve is kept and marked unresolved; a column key pins the revision it had; `page` is kept as
+  given and over 500 characters is refused.
 - Permission: `flag_gap` is not listed without `--allow-writes`; a reader is refused through the server and through
   MCP; an editor succeeds and is recorded as the flagger.
 - Status follows the transitions table and nothing else: `reject` needs a reason, `reopen` works only from `proposed`
@@ -374,6 +412,11 @@ by a function returning fixed drafts:
 - Checks on model output: an invented key, a missing section, an unknown `kind`, an `answers` id outside the group and
   raw `<script>` are each dropped, escaped or refused as described.
 - Answered flags get a `proposed` event naming the branch and path.
+- Flags about pages: a flag on an imported page's `document:` key gets a new correction page and leaves the old page
+  unchanged; a flag whose `page` names a fixture page with no `odcl:` block gets one commit that changes only that
+  page's frontmatter (body and other keys byte for byte the same), and a page with no frontmatter gets one; a page that
+  already has a block, in frontmatter or a comment, is never changed; a site address is turned into the right path
+  with `--site-url`; a `page` that names no file is placed or reported like a flag without a key.
 
 **`tests/test_docs.py`** additions:
 
