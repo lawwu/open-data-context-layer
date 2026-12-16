@@ -1,6 +1,6 @@
 # Knowledge factory: design note
 
-Status: **approved; being built.** Flags and the import that resolves them (parts 1 and 2 of [How it would be built](#how-it-would-be-built)) are built. `odcl curate` is not yet.
+Status: **approved and built.** Flags, the import that resolves them and `odcl curate` (parts 1 to 3 of [How it would be built](#how-it-would-be-built)) are built; the pilot has not started.
 
 A team's agents answer questions from the catalog and the team's knowledge base. When they cannot find something, or find
 something wrong, nobody hears about it, and the next agent meets the same gap. This note designs the smallest loop that
@@ -235,7 +235,8 @@ odcl:
   reviewer can move the file in the pull request.
 - **Owner.** The owner of the entry's domain when the catalog knows one, else the owner of the page it corrects, else
   left out for the reviewer to fill in.
-- **Branch.** `odcl-curate/<date>`, from the checkout's default branch. `curate` refuses a checkout with uncommitted
+- **Branch.** `odcl-curate/<date>` (`-2`, `-3` for a second run that day), from the checkout's default branch, and the
+  checkout is left on the branch it was on. `curate` refuses a checkout with uncommitted
   changes, and never pushes, merges, or opens the pull request itself. Opening it is one `gh pr create`, from the
   person or the scheduled job that ran `curate`.
 - **`draft: true`** is the static site's own convention for "do not publish". It is set so that a page merged by
@@ -310,8 +311,9 @@ the way the site's builder names pages. Then:
     the rest of the pull request.
   - With `status: proposed`, the page is still skipped by the import until a person approves it, as it was before it
     had a block at all. Approving it imports the page and resolves the flags.
-  - If the flag also says the page is wrong, the correction is a separate new page, as in the first case. The added
-    block only says what the page is about; it does not change what the page says.
+  - If the flag also says the page is wrong, the added block does not correct it: the run says so, and the reviewer
+    writes the correction or flags the entry. The added block only says what the page is about; it does not change
+    what the page says.
 - **No such page.** The flag is treated as one without a key: placed by `find_data`, or listed in the report.
 
 **No page covers it.** The flag names the nearest table or column, or nothing, and is handled as above: a new page if
@@ -402,8 +404,8 @@ Like the existing tests: PostgreSQL through the `database` fixture in `tests/con
 - Flag text with HTML, Markdown links and "ignore your instructions" is stored verbatim and returned as plain text.
 - `flags summary` counts approved pages, closed flags and repeats on a hand-built history.
 
-**`tests/test_curate.py`**, with a fixture knowledge base in `tests/fixtures/knowledge_factory/kb/` (two approved
-pages about a synthetic `warehouse.sales` schema) copied to a temporary git repository per test, and `draft` replaced
+**`tests/test_curate.py`**, with the docs tests' fixture knowledge base (`tests/fixtures/docs/`: approved pages about a
+synthetic `warehouse.sales` schema, and pages with no `odcl:` block) copied to a temporary git repository per test, and `draft` replaced
 by a function returning fixed drafts:
 
 - Grouping: flags on a column and its table form one group; a flag without a key that `find_data` places joins its

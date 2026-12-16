@@ -453,6 +453,36 @@ def _flags_summary_text(r, params):
     return out
 
 
+def _curate_text(r, params):
+    out = []
+    for g in r["prompts"]:
+        out += [f"{g['type']} {g['about']}  flags {', '.join(map(str, g['flags']))}: the prompt it would send", g["prompt"], ""]
+    verb = "would write" if r["dry_run"] else "wrote"
+    for p in r["pages"]:
+        out.append(f"{verb} {p['path']}  ({p['title']})  answers flags {', '.join(map(str, p['answers']))}")
+        out += [f"    {x}" for x in p["problems"]]
+        if r["dry_run"]:
+            out += ["    " + line for line in p["text"].splitlines()]
+    for b in r["blocks"]:
+        out.append(f"{verb} an odcl block in {b['path']}  answers flags {', '.join(map(str, b['answers']))}")
+        out += [f"    {x}" for x in b["problems"]]
+        if b["also_wrong"]:
+            out.append(f"    flags {', '.join(map(str, b['also_wrong']))} also say the page is wrong: the block does not correct it")
+    for s in r["skipped"]:
+        out.append(f"no page for {s['about']}  (flags {', '.join(map(str, s['flags']))})")
+        out += [f"    {x}" for x in s["why"]]
+    out += [f"could not place flag {f['id']}: {f['detail'][:150]}" for f in r["unplaced"]]
+    if r["left_for_later"]:
+        out.append(f"left for a later run (--limit): {', '.join(r['left_for_later'])}")
+    out += [f"may be stale: {c['document']} describes {c['key']}, redefined since" for c in r["may_be_stale"]]
+    if r["branch"]:
+        out += [f"On branch {r['branch']} of {r['kb']}; flags {', '.join(map(str, r['proposed']))} are now proposed. To open the pull request:"]
+        out += [f"  {c}" for c in r["commands"]]
+    elif not r["dry_run"] and not (r["pages"] or r["blocks"]):
+        out.append("Nothing to propose: no branch made.")
+    return out or ["No open flag."]
+
+
 def _joins_text(result, params):
     return [_join_line(j) for j in result] or ["No join has been measured here."]
 
@@ -1100,6 +1130,18 @@ def _ops() -> list[Operation]:
                   lambda c, flag: _module("flags").reopen(c, flag),
                   (Param("flag", "its number", kind="int", cli="positional", metavar="FLAG", required=True),),
                   role="editor", cli="flag reopen", http="POST /v1/flags/{flag}/reopen", text=lambda r, p: [_flag_line(r)]),
+
+        Operation("curate", "propose knowledge-base pages that answer open flags, on a new branch of the knowledge base, for a person to review",
+                  lambda c, kb, folder="proposed", dry_run=False, since=None, limit=10, site_url=None:
+                  _module("curate").curate(c, kb, folder=folder, dry_run=bool(dry_run), since=since, limit=limit, site_url=site_url),
+                  (Param("kb", "the knowledge base's git checkout", required=True, metavar="PATH", http=None),
+                   Param("folder", "the folder in it new pages go in", default="proposed", http=None),
+                   Param("dry_run", "say what it would write, or the prompts it would send without $ODCL_CURATOR_COMMAND; write and record nothing",
+                         kind="bool", http=None),
+                   Param("since", "only flags raised within this span, like 7d", http=None),
+                   Param("limit", "at most this many pages in one run", kind="int", default=10, http=None),
+                   Param("site_url", "the knowledge base's published address, to find pages flags name by address", metavar="URL", http=None)),
+                  role="editor", cli="curate", text=_curate_text),
 
         # alerts
         Operation("alerts_subscribe", "send alerts about a project, an owner's projects or every project (editor)", _subscribe,
