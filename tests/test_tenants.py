@@ -1,7 +1,6 @@
 """One definition, many tenants: copies inherit from their definition, a claim can be of one tenant, reads answer the
 definition first, and a definition rolls up what differs between its tenants."""
 import json
-import threading
 import urllib.request
 
 import pytest
@@ -9,7 +8,6 @@ import pytest
 from odcl import Catalog, CatalogError, docs, joins, quality, tenants
 from odcl.cli import main
 from odcl.mcp import Tools
-from odcl.server import make_server
 
 pytest.importorskip("yaml")
 
@@ -346,15 +344,9 @@ def test_a_claim_names_a_tenant_only_with_a_kind_and_a_value_only_on_a_stat(cata
 
 
 @pytest.fixture
-def served(described, database):
+def served(described, database, serve):
     tenants.record_coverage(described, LISTING)
-    server = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield database, f"http://127.0.0.1:{server.server_address[1]}"
-    finally:
-        server.shutdown()
-        server.server_close()
+    return database, serve()
 
 
 @pytest.mark.parametrize("tool, args, cli, url", [

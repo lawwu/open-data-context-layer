@@ -4,7 +4,6 @@ import hashlib
 import http.cookies
 import json
 import secrets
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -17,7 +16,6 @@ jwt = pytest.importorskip("jwt")
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 
 from odcl import Catalog, sso, users  # noqa: E402
-from odcl.server import make_server  # noqa: E402
 from odcl.store import CatalogError  # noqa: E402
 
 CLIENT, SECRET = "odcl-test", "client-secret"
@@ -27,7 +25,7 @@ class Provider:
     """Discovery, signing keys and a token endpoint. `approve` stands in for a person signing in at the provider: it
     takes the address odcl sent the browser to and answers the code the provider would send back."""
 
-    def __init__(self):
+    def __init__(self, start_http):
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.codes = {}
         provider = self
@@ -65,9 +63,7 @@ class Provider:
                 claims = {"iss": provider.issuer, "aud": CLIENT, "iat": now, "exp": now + 300, "nonce": grant["nonce"], **grant["claims"]}
                 self._json(200, {"access_token": "x", "token_type": "Bearer", "id_token": jwt.encode(claims, provider.key, "RS256", headers={"kid": "k1"})})
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.issuer = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.issuer = start_http(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
 
     def metadata(self):
         return {"issuer": self.issuer, "authorization_endpoint": f"{self.issuer}/authorize", "token_endpoint": f"{self.issuer}/token",
@@ -106,27 +102,21 @@ def request(url, method="GET", cookies=None, body=None, headers=None):
 
 
 @pytest.fixture
-def provider():
-    p = Provider()
+def provider(start_http):
+    p = Provider(start_http)
     sso.forget_provider()
-    yield p
-    p.server.shutdown()
-    p.server.server_close()
+    return p
 
 
 @pytest.fixture
-def odcl(database, provider, monkeypatch):
+def odcl(serve, provider, monkeypatch):
     """An odcl serve with single sign-on through the fake provider. People in Odcl.Editor become editors on their first sign-in."""
     env = {"ODCL_OIDC_ISSUER": provider.issuer, "ODCL_OIDC_CLIENT_ID": CLIENT, "ODCL_OIDC_CLIENT_SECRET": SECRET,
            "ODCL_OIDC_ALLOW_INSECURE_HTTP": "true", "ODCL_OIDC_ADMIN_EMAILS": "ana@example.com",
            "ODCL_OIDC_ROLE_CLAIM": "roles", "ODCL_OIDC_ROLE_VALUES": "Odcl.Editor=editor, Odcl.Importer=importer"}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    server = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-    server.server_close()
+    return serve()
 
 
 def sign_in(provider, url, next_path="/", **claims):

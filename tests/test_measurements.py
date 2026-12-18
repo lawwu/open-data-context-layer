@@ -1,6 +1,5 @@
 """What was measured of a table (rows, size, freshness) is kept beside its entry, not in its revisions."""
 import json
-import threading
 import urllib.request
 
 import pytest
@@ -8,7 +7,6 @@ import pytest
 from odcl import Catalog, CatalogError, measurements, tenants
 from odcl.cli import main
 from odcl.mcp import Tools
-from odcl.server import make_server
 
 ORDERS = "table:core.sales.orders"
 # a table as `sounding describe` prints it, cut down to what odcl reads and a little it does not
@@ -100,27 +98,21 @@ def test_a_table_as_sounding_describes_it_is_a_reading_and_a_coverage_row(catalo
         1200, 3_400_000_000, 730, 900_000_000, "sounding")
 
 
-def test_the_command_line_the_http_api_and_mcp_say_what_was_measured_alike(catalog, database, capsys):
+def test_the_command_line_the_http_api_and_mcp_say_what_was_measured_alike(catalog, database, capsys, serve):
     measurements.record(catalog, [{"table": "core.sales.orders", "rows": 7, "observed_at": "2026-12-01T07:00:00Z"}], "nightly")
     from odcl import users
     users.add(catalog, "loader", "importer")
     token = users.make_token(catalog, "loader")["token"]
     catalog.db.commit()
-    server = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
-    try:
-        request = urllib.request.Request(base + "/v1/measurements", data=json.dumps({"source": "nightly", "rows": [{"table": "core.sales.orders", "rows": 9}]}).encode(),
-                                         method="POST", headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(request) as response:
-            assert json.loads(response.read())["added"] == 1
-        with urllib.request.urlopen(base + "/v1/entries/core.sales.orders/measurements") as response:
-            from_http = json.loads(response.read())
-        with urllib.request.urlopen(base + "/v1/entries/core.sales.orders") as response:
-            shown = json.loads(response.read())
-    finally:
-        server.shutdown()
-        server.server_close()
+    base = serve()
+    request = urllib.request.Request(base + "/v1/measurements", data=json.dumps({"source": "nightly", "rows": [{"table": "core.sales.orders", "rows": 9}]}).encode(),
+                                     method="POST", headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(request) as response:
+        assert json.loads(response.read())["added"] == 1
+    with urllib.request.urlopen(base + "/v1/entries/core.sales.orders/measurements") as response:
+        from_http = json.loads(response.read())
+    with urllib.request.urlopen(base + "/v1/entries/core.sales.orders") as response:
+        shown = json.loads(response.read())
     assert main(["--database-url", database, "--json", "measurements", "core.sales.orders"]) == 0
     assert json.loads(capsys.readouterr().out) == from_http and [r["rows"] for r in from_http["history"]] == [9, 7]
     with Catalog(database, actor="ana") as c:

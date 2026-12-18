@@ -1,6 +1,5 @@
 """What the HTTP server, single sign-on and outgoing requests refuse: one test for each problem a review found."""
 import json
-import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,24 +34,12 @@ def people(database):
 
 
 @pytest.fixture
-def served(database):
-    servers = []
-
-    def start(**options):
-        server = make_server(database, host="127.0.0.1", port=0, sso=False, **options)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        servers.append(server)
-        return f"http://127.0.0.1:{server.server_address[1]}"
-    yield start
-    for server in servers:
-        server.shutdown()
-        server.server_close()
-
-
-def run_server(handler):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+def run_server(start_http):
+    def start(handler):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        start_http(server)
+        return server
+    return start
 
 
 # ---- single sign-on: only a verified email counts ------------------------------------------------------------------
@@ -105,8 +92,8 @@ def test_single_sign_on_on_an_address_others_reach_needs_https(provider, databas
 
 
 # ---- someone who did not sign in is not a trusted connection ----------------------------------------------------
-def test_no_one_revokes_a_token_without_signing_in_and_a_reader_learns_nothing_of_others(served, people):
-    url = served()
+def test_no_one_revokes_a_token_without_signing_in_and_a_reader_learns_nothing_of_others(serve, people):
+    url = serve(sso=False)
     assert call(f"{url}/v1/me/tokens/{people['ana']['id']}/revoke", "POST", {})[0] == 401
     assert call(f"{url}/v1/me", token=people["ana"]["token"])[1]["user"]["name"] == "ana"  # still works
     unknown = call(f"{url}/v1/me/tokens/tok_000000000000/revoke", "POST", {}, token=people["rita"]["token"])
@@ -115,36 +102,36 @@ def test_no_one_revokes_a_token_without_signing_in_and_a_reader_learns_nothing_o
     assert call(f"{url}/v1/me/tokens/{people['rita']['id']}/revoke", "POST", {}, token=people["rita"]["token"])[0] == 200  # her own
 
 
-def test_every_write_needs_a_signed_in_user(served, people):
-    url = served()
+def test_every_write_needs_a_signed_in_user(serve, people):
+    url = serve(sso=False)
     status, body = call(f"{url}/v1/alerts/send", "POST", {"dry_run": True})
     assert status == 401
 
 
-def test_no_one_reads_subscriptions_without_signing_in_and_a_webhook_s_secret_is_not_shown(served, people, database):
+def test_no_one_reads_subscriptions_without_signing_in_and_a_webhook_s_secret_is_not_shown(serve, people, database):
     with Catalog(database, token=people["bob"]["token"]) as bob:
         alerts.subscribe(bob, everything=True, channel="email", address="bob.private@example.com")
         alerts.subscribe(bob, everything=True, channel="webhook", address="https://user:s3cret@hooks.example.com:8443/abc")
-    url = served()
+    url = serve(sso=False)
     assert call(f"{url}/v1/alerts/subscriptions") == (200, [])
     status, listed = call(f"{url}/v1/alerts/subscriptions", token=people["bob"]["token"])
     assert [s["address"] for s in listed] == ["bob.private@example.com", "https://hooks.example.com:8443/…"]
 
 
-def test_once_there_are_users_an_openlineage_event_needs_a_token(served, people, monkeypatch):
-    url = served(accept_lineage=True)
+def test_once_there_are_users_an_openlineage_event_needs_a_token(serve, people, monkeypatch):
+    url = serve(sso=False, accept_lineage=True)
     assert call(f"{url}/api/v1/lineage", "POST", EVENT)[0] == 401
     assert call(f"{url}/api/v1/lineage", "POST", EVENT, token=people["rita"]["token"])[0] == 403  # a reader is not an importer
     monkeypatch.setenv("ODCL_LINEAGE_TOKEN", "shared-secret")
     assert call(f"{url}/api/v1/lineage", "POST", EVENT, token="shared-secret")[0] == 201
 
 
-def test_before_anyone_signs_up_an_openlineage_event_is_accepted_as_before(served):
-    assert call(f"{served(accept_lineage=True)}/api/v1/lineage", "POST", EVENT)[0] == 201
+def test_before_anyone_signs_up_an_openlineage_event_is_accepted_as_before(serve):
+    assert call(f"{serve(sso=False, accept_lineage=True)}/api/v1/lineage", "POST", EVENT)[0] == 201
 
 
-def test_a_request_that_breaks_something_gets_an_answer(served):
-    status, body = call(f"{served()}/v1/entries/%00/diff")
+def test_a_request_that_breaks_something_gets_an_answer(serve):
+    status, body = call(f"{serve(sso=False)}/v1/entries/%00/diff")
     assert status in (400, 500) and "error" in body
 
 
@@ -164,7 +151,7 @@ class Redirecting(BaseHTTPRequestHandler):
     do_GET = do_POST  # noqa: N815
 
 
-def test_a_webhook_that_redirects_is_a_failed_delivery_and_is_not_followed(monkeypatch):
+def test_a_webhook_that_redirects_is_a_failed_delivery_and_is_not_followed(monkeypatch, run_server):
     hits = []
 
     class Inside(BaseHTTPRequestHandler):
@@ -177,14 +164,11 @@ def test_a_webhook_that_redirects_is_a_failed_delivery_and_is_not_followed(monke
             self.send_header("Content-Length", "0")
             self.end_headers()
     inside = run_server(Inside)
-    hook = run_server(type("Hook", (Redirecting,), {"target": f"http://127.0.0.1:{inside.server_address[1]}/metadata"}))
+    hook = run_server(type("Hook", (Redirecting,), {"target": f"http://127.0.0.1:{inside.server_port}/metadata"}))
     monkeypatch.setenv("ODCL_ALERT_ALLOW_HOSTS", "127.0.0.1")
     with pytest.raises(CatalogError, match="answered 302"):
-        alerts._post(f"http://127.0.0.1:{hook.server_address[1]}/hook", {"x": 1})
+        alerts._post(f"http://127.0.0.1:{hook.server_port}/hook", {"x": 1})
     assert hits == []
-    for server in (inside, hook):
-        server.shutdown()
-        server.server_close()
 
 
 @pytest.mark.parametrize("url", ["https://127.0.0.1/hook", "https://169.254.169.254/latest", "https://10.0.0.5/x", "http://localhost:9/x"])
@@ -194,7 +178,7 @@ def test_a_webhook_on_an_internal_address_is_refused_unless_an_admin_allows_it(u
         alerts._post(url, {"x": 1})
 
 
-def test_a_server_that_redirects_does_not_get_the_token_sent_on(monkeypatch):
+def test_a_server_that_redirects_does_not_get_the_token_sent_on(monkeypatch, run_server):
     from odcl.mcp import Remote
     seen = []
 
@@ -209,10 +193,7 @@ def test_a_server_that_redirects_does_not_get_the_token_sent_on(monkeypatch):
             self.end_headers()
             self.wfile.write(b"{}")
     elsewhere = run_server(Elsewhere)
-    first = run_server(type("First", (Redirecting,), {"target": f"http://127.0.0.1:{elsewhere.server_address[1]}/v1/me"}))
+    first = run_server(type("First", (Redirecting,), {"target": f"http://127.0.0.1:{elsewhere.server_port}/v1/me"}))
     with pytest.raises(CatalogError, match="redirected"):
-        Remote(f"http://localhost:{first.server_address[1]}", "odcl_SECRET")
+        Remote(f"http://localhost:{first.server_port}", "odcl_SECRET")
     assert seen == []
-    for server in (elsewhere, first):
-        server.shutdown()
-        server.server_close()

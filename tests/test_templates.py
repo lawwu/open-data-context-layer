@@ -2,7 +2,6 @@
 definition."""
 import copy
 import json
-import threading
 import urllib.request
 from pathlib import Path
 
@@ -11,7 +10,6 @@ import pytest
 from odcl import Catalog, CatalogError, dataform, joins, templates, tenants, users
 from odcl.cli import main
 from odcl.dbt import import_project
-from odcl.server import make_server
 
 from test_dataform import INVOCATION, FakeDataform, load
 
@@ -111,7 +109,7 @@ def test_a_listing_from_the_system_that_owns_tenants_keeps_the_names_current(cat
     assert "--replace goes with --coverage or --tenant-aliases" in capsys.readouterr().err
 
 
-def test_the_command_line_and_the_http_api_keep_and_list_names(catalog, database, capsys):
+def test_the_command_line_and_the_http_api_keep_and_list_names(catalog, database, capsys, serve):
     assert main(["--database-url", database, "tenants", "alias", "acme", "acme-prod-4821", "ACME"]) == 0
     assert capsys.readouterr().out == "acme  also acme-prod-4821\n"
     assert main(["--database-url", database, "tenants", "aliases"]) == 0
@@ -122,27 +120,21 @@ def test_the_command_line_and_the_http_api_keep_and_list_names(catalog, database
     users.add(catalog, "eve", "editor")
     token = users.make_token(catalog, "eve")["token"]
     catalog.db.commit()
-    server = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
+    base = serve()
 
     def post(path, body):
         request = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
                                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(request) as response:
             return json.loads(response.read())
-    try:
-        assert post("/v1/tenants/initech/aliases", {"aliases": ["initech-prod-0007"]})["aliases"] == ["initech-prod-0007"]
-        with urllib.request.urlopen(base + "/v1/tenants") as response:
-            assert [t["tenant"] for t in json.loads(response.read())["tenants"]] == ["acme", "initech"]
-        with urllib.request.urlopen(base + "/v1/entries/core.hr.pay_lines/tenants?tenant=initech-prod-0007") as response:
-            assert [r["tenant"] for r in json.loads(response.read())["rows"]] == ["initech"]
-        made = post(f"/v1/templates/{BRONZE[6:]}", {"patterns": [PATTERN], "exclude": ["features.bronze_pooled_*"]})
-        assert made["template"] is True and made["columns"] == ["amount", "pay_code", "tenant_id"]
-        assert post("/v1/tenants/unalias", {"aliases": ["initech"]}) == {"removed": ["initech", "initech-prod-0007"]}
-    finally:
-        server.shutdown()
-        server.server_close()
+    assert post("/v1/tenants/initech/aliases", {"aliases": ["initech-prod-0007"]})["aliases"] == ["initech-prod-0007"]
+    with urllib.request.urlopen(base + "/v1/tenants") as response:
+        assert [t["tenant"] for t in json.loads(response.read())["tenants"]] == ["acme", "initech"]
+    with urllib.request.urlopen(base + "/v1/entries/core.hr.pay_lines/tenants?tenant=initech-prod-0007") as response:
+        assert [r["tenant"] for r in json.loads(response.read())["rows"]] == ["initech"]
+    made = post(f"/v1/templates/{BRONZE[6:]}", {"patterns": [PATTERN], "exclude": ["features.bronze_pooled_*"]})
+    assert made["template"] is True and made["columns"] == ["amount", "pay_code", "tenant_id"]
+    assert post("/v1/tenants/unalias", {"aliases": ["initech"]}) == {"removed": ["initech", "initech-prod-0007"]}
     assert main(["--database-url", database, "tenants", "unalias", "acme-prod-4821"]) == 0
 
 

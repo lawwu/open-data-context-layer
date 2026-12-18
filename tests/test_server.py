@@ -1,6 +1,5 @@
 """`odcl serve`: the HTTP API and the web page. Every read answers with what the Python operation answers."""
 import json
-import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -10,28 +9,12 @@ import pytest
 
 from odcl import Catalog, vertex
 from odcl.dbt import dbt_entries
-from odcl.server import make_server
 from test_dataform import SNAPSHOT, sync_history
 from test_openlineage import EVENT
 from test_vertex import EXPECTED, FakeVertex, build, load
 
 DBT = Path(__file__).parent / "fixtures" / "dbt_medallion" / "target"
 GOLD = "churn.main_gold.account_features"
-
-
-@pytest.fixture
-def serve(database):
-    servers = []
-
-    def start(**options):
-        server = make_server(database, host="127.0.0.1", port=0, **options)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        servers.append(server)
-        return f"http://127.0.0.1:{server.server_address[1]}"
-    yield start
-    for server in servers:
-        server.shutdown()
-        server.server_close()
 
 
 @pytest.fixture
