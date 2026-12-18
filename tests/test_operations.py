@@ -2,7 +2,6 @@
 import inspect
 import json
 import re
-import threading
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -13,7 +12,7 @@ from odcl import Catalog
 from odcl.cli import main, parser
 from odcl.mcp import TOOLS, Tools
 from odcl.operations import OPERATIONS, prepare
-from odcl.server import ROUTES, make_server
+from odcl.server import ROUTES
 
 
 @pytest.mark.parametrize("op", OPERATIONS, ids=lambda op: op.name)
@@ -53,7 +52,7 @@ def test_prepare_fills_defaults_joins_words_and_reads_strings():
 
 
 @pytest.fixture
-def served(database):
+def served(database, serve):
     with Catalog(database, actor="ana") as c:
         c.put("table", {"path": "core.sales.daily_totals", "description": "Totals by day"})
         c.put("column", {"table": "core.sales.daily_totals", "name": "amount", "dtype": "NUMERIC"})
@@ -61,13 +60,7 @@ def served(database):
         c.put("project", {"name": "forecast", "description": "Daily forecast"})
         c.use("forecast", ["core.sales.daily_totals.net"])
         c.put("column", {"table": "core.sales.daily_totals", "name": "amount", "dtype": "FLOAT64"})
-    server = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield database, f"http://127.0.0.1:{server.server_address[1]}"
-    finally:
-        server.shutdown()
-        server.server_close()
+    return database, serve()
 
 
 @pytest.mark.parametrize("tool, args, cli, url", [

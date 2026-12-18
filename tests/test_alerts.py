@@ -1,6 +1,5 @@
 """Alerts: who is told when data a project uses changes after it used it, or is gone from its source."""
 import json
-import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -10,7 +9,7 @@ from odcl.cli import main
 
 
 @pytest.fixture
-def hook(monkeypatch):
+def hook(monkeypatch, start_http):
     """A local webhook that keeps what is posted to it, and fails while `failing` is set. It is on this machine, an
     internal address, so it is allowed the way an admin would allow one."""
     monkeypatch.setenv("ODCL_ALERT_ALLOW_HOSTS", "127.0.0.1")
@@ -29,10 +28,8 @@ def hook(monkeypatch):
         def log_message(self, format, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}/hook", got, state
-    server.shutdown()
+    url = start_http(HTTPServer(("127.0.0.1", 0), Handler))
+    return url + "/hook", got, state
 
 
 @pytest.fixture

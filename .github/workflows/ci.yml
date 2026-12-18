@@ -16,7 +16,9 @@ jobs:
           POSTGRES_DB: odcl_test
         ports:
           - 5432:5432
+        # Each test migrates a new schema. Keep the throwaway cluster and WAL in memory.
         options: >-
+          --tmpfs /var/lib/postgresql/data
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
           --health-timeout 5s

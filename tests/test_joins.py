@@ -1,6 +1,5 @@
 """Joins with evidence: the columns two tables were joined on, what the join did, and the joins that do not work."""
 import json
-import threading
 import urllib.request
 from datetime import date
 from urllib.parse import quote
@@ -127,12 +126,11 @@ def test_a_reader_cannot_record_a_join(database, catalog):
     assert refused.value.code == "forbidden"
 
 
-def test_the_command_line_the_api_and_the_mcp_tools_record_and_read_joins(database, catalog, capsys):
+def test_the_command_line_the_api_and_the_mcp_tools_record_and_read_joins(database, catalog, capsys, serve):
     pytest.importorskip("mcp")
     from odcl import users
     from odcl.cli import main
     from odcl.mcp import Tools
-    from odcl.server import make_server
     db = ["--database-url", database, "--as", "ana"]
     assert main([*db, "joins", "record", "warehouse.hr.pay_lines.pay_code=warehouse.hr.pay_codes.code", "--fails", "--rate", "31%", "--says", "reused across tenants",
                  "--measured", "2026-11-02"]) == 0
@@ -147,21 +145,16 @@ def test_the_command_line_the_api_and_the_mcp_tools_record_and_read_joins(databa
 
     users.add(catalog, "ed", "editor")
     token = users.make_token(catalog, "ed", "test")["token"]
-    server = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = serve()
 
     def call(path, body=None):
-        request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{path}", data=json.dumps(body).encode() if body is not None else None,
+        request = urllib.request.Request(f"{base}{path}", data=json.dumps(body).encode() if body is not None else None,
                                          headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         with urllib.request.urlopen(request) as response:
             return json.loads(response.read())
-    try:
-        assert [j["id"] for j in call(f"/v1/entries/{quote(CODES, safe='')}/joins")] == [expected[0]["id"], made["id"]]
-        posted = call("/v1/joins", {"on": ["warehouse.hr.staff.manager_id=warehouse.hr.staff.id"], "match_rate": "88%"})
-        assert posted["recorded_by"] == "ed" and call(f"/v1/joins/{posted['id']}/retract", {}) == {"join": posted["id"], "retracted": True,
-                                                                                                    "left_table": STAFF, "right_table": STAFF}
-    finally:
-        server.shutdown()
-        server.server_close()
+    assert [j["id"] for j in call(f"/v1/entries/{quote(CODES, safe='')}/joins")] == [expected[0]["id"], made["id"]]
+    posted = call("/v1/joins", {"on": ["warehouse.hr.staff.manager_id=warehouse.hr.staff.id"], "match_rate": "88%"})
+    assert posted["recorded_by"] == "ed" and call(f"/v1/joins/{posted['id']}/retract", {}) == {"join": posted["id"], "retracted": True,
+                                                                                                "left_table": STAFF, "right_table": STAFF}
     assert main([*db, "joins", "retract", "1"]) == 0 and "join 1 retracted" in capsys.readouterr().out
     assert main([*db, "joins", "list", "warehouse.hr.staff"]) == 0 and "No join has been measured here." in capsys.readouterr().out
