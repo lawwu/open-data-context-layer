@@ -140,8 +140,10 @@ def test_a_pattern_names_the_part_of_a_path_that_is_the_tenant(catalog, database
 def test_a_copy_inherits_what_its_definition_says_and_adds_its_own(described):
     c = described
     rows = [(r["claim"], r["says"], r["through"], r.get("tenant"), r.get("from_definition", False)) for r in c.documents(ACME)]
-    assert rows == [("trap", EVERYWHERE, LINES, None, True),
-                    ("stat", "Rebuild matches the paid total in 99% of day-codes", LINES, "acme", True)]  # not globex's or initech's
+    assert rows == [("trap", EVERYWHERE, LINES, None, True), ("trap", TEST_CODES, CODE, "acme", True),  # its columns' too, as its traps
+                    ("stat", "4% of amounts are negative", "column:t-acme.hr.pay_lines.amount", "acme", False),
+                    ("stat", "Rebuild matches the paid total in 99% of day-codes", LINES, "acme", True),  # not globex's or initech's
+                    ("vocab", "REG = regular hours", CODE, None, True)]
     column = [(r["claim"], r["says"], r["through"], r.get("tenant"), r.get("from_definition", False)) for r in c.documents("t-acme.hr.pay_lines.pay_code")]
     assert column == [("trap", EVERYWHERE, LINES, None, True), ("trap", TEST_CODES, CODE, "acme", True), ("vocab", "REG = regular hours", CODE, None, True),
                       ("stat", "Rebuild matches the paid total in 99% of day-codes", LINES, "acme", True)]
@@ -255,14 +257,16 @@ def test_a_definition_rolls_up_what_differs_by_tenant_and_lists_tenants_on_reque
 def test_a_definition_says_the_facts_for_every_tenant_and_merges_one_tenants_on_request(described):
     c = described
     shown = c.get(LINES)
-    assert [(d["claim"], d["says"]) for d in shown["documents"]] == [("trap", EVERYWHERE)]  # the stats of single tenants are rolled up, not listed
+    assert [(d["claim"], d["says"], d["through"]) for d in shown["documents"]] == [  # what single tenants say is rolled up, not listed
+        ("trap", EVERYWHERE, LINES), ("vocab", "REG = regular hours", CODE)]
     assert [j["match_rate"] for j in shown["joins"]] == [1.0]
     assert shown["tenants"]["tenants"] == 2 and shown["tenants"]["rollups"][1]["says"] == "match rate 83%–99% at 3 tenants (median 93%)"
     assert "rows" not in shown["tenants"] and "at_tenant" not in shown
 
     acme = c.get(LINES, tenant="acme")
     assert [(d["claim"], d["says"], d.get("tenant")) for d in acme["documents"]] == [
-        ("trap", EVERYWHERE, None), ("stat", "Rebuild matches the paid total in 99% of day-codes", "acme")]
+        ("trap", EVERYWHERE, None), ("trap", TEST_CODES, "acme"), ("stat", "Rebuild matches the paid total in 99% of day-codes", "acme"),
+        ("vocab", "REG = regular hours", None), ("stat", "4% of amounts are negative", "acme")]  # the last of its registered copy's column
     assert [(t["says"], t.get("tenant")) for t in acme["traps"]] == [(EVERYWHERE, None), (TEST_CODES, "acme")]
     assert [(j["match_rate"], j["tenant"]) for j in acme["joins"]] == [(0.974, "acme"), (1.0, None)]
     assert acme["at_tenant"]["copy"] == ACME and acme["at_tenant"]["missing_columns"] == ["pay_code_name"] and acme["tenants"] == {"tenants": 2, "registered": 2}
