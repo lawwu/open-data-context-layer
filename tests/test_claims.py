@@ -155,3 +155,17 @@ def test_the_command_line_and_the_mcp_tools_put_traps_first(database, catalog, t
     assert tools.call("find_data", {"query": "pay summary", "kind": "table"})["results"][0]["traps"][0]["severity"] == "high"
     assert tools.call("documents_for", {"key": CODE})["documents"][0]["claim"] == "trap"
     assert list(tools.call("get_entry", {"key": SUMMARY}))[3] == "traps" and "traps" in INSTRUCTIONS
+
+
+def test_a_table_says_what_pages_say_of_its_columns(catalog, tmp_path):
+    """A reader of a table meets what its codes mean before filtering on one, without asking about each column."""
+    load(catalog, write(tmp_path, pay_codes=PAY_CODES, notes=NOTES_PAGE))
+    rows = catalog.documents(CODES)
+    assert [(r["claim"], r["says"], r["through"]) for r in rows] == [
+        ("trap", "Codes are reused across tenants", CODE),             # traps first, the worst first
+        ("trap", "Late on the first of the month", CODES),
+        (None, "One row per pay code", CODES),                         # then the table's own, then its columns'
+        ("vocab", "REG = regular hours, OT = overtime", CODE),
+        ("stat", "212 distinct codes", CODE)]                          # "Loaded nightly" says nothing typed of the column: left out
+    assert catalog.get(CODES)["documents"] == rows
+    assert catalog.documents(SUMMARY) == [r for r in catalog.documents(SUMMARY) if r["through"] == SUMMARY]  # its column has nothing typed

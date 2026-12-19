@@ -1040,8 +1040,9 @@ class Catalog:
         """What documents say about an entry now, traps first: one row for each claim a page makes about it, with the
         part of the page, what it says, and the claim's kind (`claim`: trap, vocab, stat or coverage; None for what a
         page says without one) and `severity`. A column also gets what pages say about its table: every typed claim,
-        and what a page says without a kind when it says nothing of the column itself. `changed_since`: the entry was
-        redefined after the page described it.
+        and what a page says without a kind when it says nothing of the column itself. A table also gets every typed
+        claim about its current columns, so a reader of the table meets what its codes mean; `through` names the
+        column. `changed_since`: the entry was redefined after the page described it.
 
         A claim that holds for one tenant names it (`tenant`). A copy of a definition also gets what pages say about
         its definition, for every tenant and for its own, marked `from_definition`. A definition gets the claims for
@@ -1050,7 +1051,8 @@ class Catalog:
         from . import tenants as of_tenants
         key, tenant = self.resolve(name, DESCRIBED), of_tenants.named(self, tenant)
         body = self._required_head(key)["body"]
-        around = [key] + ([body["table"]] if body["kind"] == "column" else [])
+        columns = self._columns(key, retired=False) if body["kind"] == "table" else []  # what a query of the table filters and groups on
+        around = [key] + ([body["table"]] if body["kind"] == "column" else []) + columns
         found = of_tenants.sources(self, around, tenant)
         through = [s for k in around for s in found.get(k) or [{"key": k, "via": None, "tenants": None, "tenant": None}]]
         order = [s["key"] for s in through]
@@ -1058,13 +1060,18 @@ class Catalog:
                                   JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
                                   WHERE l.relation = 'describes' AND l.target_key = ANY(%s) ORDER BY l.source_key""", (order,)).fetchall()
         own = {r["source_key"] for r in rows if r["target_key"] == key}  # the pages that describe the entry itself
+        of_column = set(columns)
         out, read = [], of_tenants.claims(self)
         for r in rows:
             source = through[order.index(r["target_key"])]
             for c in read(r["claims"] or [{"kind": None, "severity": None, "section": r["section"], "says": r["says"]}]):
                 if source["tenants"] is not None and c["tenant"] not in source["tenants"]:
                     continue
-                if c["kind"] or r["target_key"] == key or r["source_key"] not in own:
+                if r["target_key"] in of_column:  # a table gets its columns' typed claims: what a code means, what null means
+                    keep = bool(c["kind"])
+                else:
+                    keep = bool(c["kind"]) or r["target_key"] == key or r["source_key"] not in own
+                if keep:
                     out.append({"document": r["source_key"], "title": r["title"], "doc_kind": r["doc_kind"], "section": c["section"], "says": c["says"],
                                 "claim": c["kind"], "severity": c["severity"], "through": r["target_key"],
                                 "changed_since": r["target_revision"] != r["target_head"], **of_tenants.marks(source, c["tenant"])})
