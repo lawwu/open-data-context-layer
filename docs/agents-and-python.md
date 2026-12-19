@@ -8,7 +8,9 @@ The catalog as MCP tools and as a Python library.
 uv run odcl mcp
 ```
 
-serves `find_data`, `get_entry`, `trace_lineage`, `documents_for`, `joins_for`, `tenants_for`, `used_by`, `what_changed` and `project_uses` over the Model Context Protocol (the official [MCP SDK](https://github.com/modelcontextprotocol/python-sdk)). With `--allow-writes` it also offers `register_project`, `record_use` and `record_join`, to a direct connection or, with `$ODCL_TOKEN`, to an editor or above.
+serves `find_data`, `get_entry`, `trace_lineage`, `documents_for`, `joins_for`, `tenants_for`, `used_by`, `what_changed` and `project_uses` over the Model Context Protocol (the official [MCP SDK](https://github.com/modelcontextprotocol/python-sdk)). With `--allow-writes` it also offers `register_project`, `record_use`, `record_join` and `flag_gap`, to a direct connection or, with `$ODCL_TOKEN`, to an editor or above.
+
+**Flagging gaps.** When an agent needs something the catalog does not have, or finds what it says wrong, it calls `flag_gap` rather than editing anything: what it was trying to do, `missing` or `wrong`, what it found, and if it knows them the entry's key (or a knowledge-base page's path), a suggested fix, evidence and its own name. The server's instructions ask it to, and to say in its answer that it did. A flag is kept as data, never acted on, and answered by a page a person approves. See [Knowledge factory](knowledge-factory.md).
 
 What an agent should know before it writes SQL comes first. A `find_data` result and `get_entry` open with `traps`: what documents say looks right about the data and is not. `documents_for` lists traps before everything else, and `joins_for` lists the joins that do not work before the ones that were measured to. See [Traps and other typed claims](describing-data.md#traps-and-other-typed-claims) and [Joins with evidence](describing-data.md#joins-with-evidence).
 

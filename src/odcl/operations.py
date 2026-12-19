@@ -427,6 +427,62 @@ def _join_line(j: dict) -> str:
             + (f"\n    {j['says']}" if j["says"] else ""))
 
 
+def _flag_line(f: dict) -> str:
+    about = f["key"] or (f"page {f['page']}" if f["page"] else "(no key)")
+    return (f"flag {f['id']}  {f['status']}  {f['problem']}  {about}" + ("" if f["key_found"] or not f["key"] else "  (not registered)")
+            + ("  (changed since flagged)" if f["changed_since"] else "") + f"  [{f['flagged_by']}" + (f", {f['agent']}" if f["agent"] else "")
+            + f", {f['flagged_at'][:10]}]\n    {f['detail'][:200]}")
+
+
+def _flags_text(result, params):
+    return [_flag_line(f) for f in result] or ["No flag."]
+
+
+def _flag_text(result, params):
+    return [_flag_line(result)] + ([f"  {_count(result['open_on_key'], 'other flag')} open on it"] if result.get("open_on_key") else [])
+
+
+def _flags_summary_text(r, params):
+    out = [f"{_count(r['flags'], 'flag')}: " + ", ".join(f"{n} {s}" for s, n in r["by_status"].items())]
+    out += [f"  {w['week']}  flagged {w['flagged']}  resolved {w['resolved']}" for w in r["weeks"]]
+    out += ["Most flagged:"] + [f"  {k['key']}  {k['flags']} ({k['open']} open)" for k in r["keys"][:10]] if r["keys"] else []
+    out.append(f"Repeats within {r['repeats']['within_days']} days of a resolved flag on the same key: {len(r['repeats']['flags'])}")
+    pages = r["pages"]
+    out.append(f"Pages proposed {pages['proposed']}, approved {pages['approved']}"
+               + (f", median {pages['median_days_to_approval']} days from first flag to approval" if pages["median_days_to_approval"] is not None else ""))
+    return out
+
+
+def _curate_text(r, params):
+    out = []
+    for g in r["prompts"]:
+        out += [f"{g['type']} {g['about']}  flags {', '.join(map(str, g['flags']))}: the prompt it would send", g["prompt"], ""]
+    verb = "would write" if r["dry_run"] else "wrote"
+    for p in r["pages"]:
+        out.append(f"{verb} {p['path']}  ({p['title']})  answers flags {', '.join(map(str, p['answers']))}")
+        out += [f"    {x}" for x in p["problems"]]
+        if r["dry_run"]:
+            out += ["    " + line for line in p["text"].splitlines()]
+    for b in r["blocks"]:
+        out.append(f"{verb} an odcl block in {b['path']}  answers flags {', '.join(map(str, b['answers']))}")
+        out += [f"    {x}" for x in b["problems"]]
+        if b["also_wrong"]:
+            out.append(f"    flags {', '.join(map(str, b['also_wrong']))} also say the page is wrong: the block does not correct it")
+    for s in r["skipped"]:
+        out.append(f"no page for {s['about']}  (flags {', '.join(map(str, s['flags']))})")
+        out += [f"    {x}" for x in s["why"]]
+    out += [f"could not place flag {f['id']}: {f['detail'][:150]}" for f in r["unplaced"]]
+    if r["left_for_later"]:
+        out.append(f"left for a later run (--limit): {', '.join(r['left_for_later'])}")
+    out += [f"may be stale: {c['document']} describes {c['key']}, redefined since" for c in r["may_be_stale"]]
+    if r["branch"]:
+        out += [f"On branch {r['branch']} of {r['kb']}; flags {', '.join(map(str, r['proposed']))} are now proposed. To open the pull request:"]
+        out += [f"  {c}" for c in r["commands"]]
+    elif not r["dry_run"] and not (r["pages"] or r["blocks"]):
+        out.append("Nothing to propose: no branch made.")
+    return out or ["No open flag."]
+
+
 def _joins_text(result, params):
     return [_join_line(j) for j in result] or ["No join has been measured here."]
 
@@ -610,7 +666,12 @@ def _import_text(result, params):
         if dry:
             out += [f"  would {how}  {key}" for how, change in (("add   ", "added"), ("change", "changed"), ("retire", "retired")) for key in result["pages"][change]]
         out += [f"  {key}  has uncommitted changes: its commit and link are of the page before them" for key in result.get("uncommitted") or []]
+        out += [f"  {key}  is proposed, not yet approved: left out" for key in result.get("proposed") or []]
+        out += [f"  {key}  {'would resolve' if dry else 'resolves'} flag{'s' if len(ids) > 1 else ''} {', '.join(map(str, ids))}"
+                for key, ids in (result.get("flags_resolved") or {}).items()]
         for key, items in result["unresolved"].items():
+            out += [f"  {key}  {i}" for i in items if i.startswith("flag ")]
+            items = [i for i in items if not i.startswith("flag ")]
             entries = [i for i in items if not i.startswith("section ")]
             sections = [i.removeprefix("section ") for i in items if i.startswith("section ")]
             if entries:
@@ -1035,6 +1096,52 @@ def _ops() -> list[Operation]:
         Operation("in_domain", "put a table, project or term in a domain (no domain takes it out)", lambda c, key, domain=None: c.set_domain(key, domain),
                   (Param("key", cli="positional", required=True), Param("domain", cli="positional", nargs="?")),
                   role="editor", cli="in-domain", http="POST /v1/entries/{key}/domain", text=_revision),
+
+        Operation("flag", "flag what you needed from the catalog and did not find, or found wrong, for a curator to answer",
+                  lambda c, task, problem, detail, key=None, page=None, suggestion=None, evidence=None, agent=None:
+                  _module("flags").flag(c, task, problem, detail, key=key, page=page, suggestion=suggestion, evidence=evidence, agent=agent),
+                  (Param("task", "what you were trying to do", required=True, mcp="task", mcp_help="What you were trying to do."),
+                   Param("problem", "what kind of gap", choices=("missing", "wrong"), required=True, mcp="problem",
+                         mcp_help="missing: it was not there; wrong: what was there was wrong."),
+                   Param("detail", "what was missing, or what was wrong and how it showed", required=True, mcp="detail",
+                         mcp_help="What was missing, or what was wrong and how you could tell."),
+                   Param("key", "the entry it was about, if you know one", mcp="key", mcp_help="The entry it was about, if you know one: a key or a path."),
+                   Param("page", "a knowledge-base page it is in, by path or address, when the page has no key", mcp="page",
+                         mcp_help="A knowledge-base page the gap is in, by path or address, when the page has no key."),
+                   Param("suggestion", "what you think the fix is", cli="--suggest", mcp="suggestion", mcp_help="What you think the fix is."),
+                   Param("evidence", "a query, a job, a link or a number that shows it; give it again for more, at most 10", kind="list", append=True,
+                         mcp="evidence", mcp_help="Up to 10 short items that show it: a query, a job id, a link, a number you measured."),
+                   Param("agent", "the agent or workflow flagging", mcp="agent", mcp_help="Your agent's or workflow's name.")),
+                  role="editor", cli="flag", http="POST /v1/flags", mcp="flag_gap", text=_flag_text,
+                  mcp_help="Flag what you needed and did not find in the catalog, or found wrong, so a curator can propose a page for a person "
+                           "to approve. Do not work around a gap silently: flag it, then say in your answer that you did."),
+        Operation("flags", "flags, newest first: all, or those of one status or about one entry",
+                  lambda c, status=None, key=None, limit=100: _module("flags").flags(c, status, key, limit),
+                  (Param("status", choices=("open", "proposed", "resolved", "rejected")), Param("key", "only those about this entry"),
+                   Param("limit", kind="int", default=100)),
+                  cli="flags", http="GET /v1/flags", text=_flags_text),
+        Operation("flags_summary", "how the flags are doing: by status and week, the keys flagged most, repeats, pages approved",
+                  lambda c: _module("flags").summary(c), cli="flags summary", http="GET /v1/flags/summary", text=_flags_summary_text),
+        Operation("flag_reject", "say a flag is not a gap, and why", lambda c, flag, why: _module("flags").reject(c, flag, why),
+                  (Param("flag", "its number, as `odcl flags` shows it", kind="int", cli="positional", metavar="FLAG", required=True),
+                   Param("why", "why it is not a gap", required=True)),
+                  role="editor", cli="flag reject", http="POST /v1/flags/{flag}/reject", text=lambda r, p: [_flag_line(r)]),
+        Operation("flag_reopen", "open a flag again: its proposal was closed, or it was rejected by mistake",
+                  lambda c, flag: _module("flags").reopen(c, flag),
+                  (Param("flag", "its number", kind="int", cli="positional", metavar="FLAG", required=True),),
+                  role="editor", cli="flag reopen", http="POST /v1/flags/{flag}/reopen", text=lambda r, p: [_flag_line(r)]),
+
+        Operation("curate", "propose knowledge-base pages that answer open flags, on a new branch of the knowledge base, for a person to review",
+                  lambda c, kb, folder="proposed", dry_run=False, since=None, limit=10, site_url=None:
+                  _module("curate").curate(c, kb, folder=folder, dry_run=bool(dry_run), since=since, limit=limit, site_url=site_url),
+                  (Param("kb", "the knowledge base's git checkout", required=True, metavar="PATH", http=None),
+                   Param("folder", "the folder in it new pages go in", default="proposed", http=None),
+                   Param("dry_run", "say what it would write, or the prompts it would send without $ODCL_CURATOR_COMMAND; write and record nothing",
+                         kind="bool", http=None),
+                   Param("since", "only flags raised within this span, like 7d", http=None),
+                   Param("limit", "at most this many pages in one run", kind="int", default=10, http=None),
+                   Param("site_url", "the knowledge base's published address, to find pages flags name by address", metavar="URL", http=None)),
+                  role="editor", cli="curate", text=_curate_text),
 
         # alerts
         Operation("alerts_subscribe", "send alerts about a project, an owner's projects or every project (editor)", _subscribe,
