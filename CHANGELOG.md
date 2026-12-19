@@ -7,6 +7,11 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+- `odcl docs`, `documents_for` and `GET /v1/entries/{key}/documents` on a table also list the typed claims (trap, vocab,
+  stat, coverage) that pages make about its columns, each naming the column in `through`, as `get_entry`'s `traps`
+  already did. Before, a trap a page said of a column showed in the table's `traps` but its page was missing from the
+  table's documents. What a page says of a column without a kind is still listed only for the column.
+
 ## 0.8.0 (2026-12-12)
 
 **Before upgrading**, back up the catalog and check that you have PostgreSQL 14 or newer.

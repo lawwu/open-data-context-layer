@@ -1040,8 +1040,10 @@ class Catalog:
         """What documents say about an entry now, traps first: one row for each claim a page makes about it, with the
         part of the page, what it says, and the claim's kind (`claim`: trap, vocab, stat or coverage; None for what a
         page says without one) and `severity`. A column also gets what pages say about its table: every typed claim,
-        and what a page says without a kind when it says nothing of the column itself. `changed_since`: the entry was
-        redefined after the page described it.
+        and what a page says without a kind when it says nothing of the column itself. A table also gets the typed
+        claims pages make about its columns, as `get_entry`'s traps do, but not what they say of a column without a
+        kind, so a wide table stays readable. `through` is the entry the page said it of. `changed_since`: that entry
+        was redefined after the page described it.
 
         A claim that holds for one tenant names it (`tenant`). A copy of a definition also gets what pages say about
         its definition, for every tenant and for its own, marked `from_definition`. A definition gets the claims for
@@ -1057,18 +1059,27 @@ class Catalog:
         rows = self.db.execute("""SELECT l.*, d.body ->> 'title' AS title, d.body ->> 'doc_kind' AS doc_kind FROM current_links l
                                   JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
                                   WHERE l.relation = 'describes' AND l.target_key = ANY(%s) ORDER BY l.source_key""", (order,)).fetchall()
+        rows = [{**r, "of": r["target_key"]} for r in rows]  # `of`: the source the link is read through
+        if body["kind"] == "table":  # a table's sources are tables: what pages claim about their columns comes in through them
+            rows += self.db.execute("""SELECT l.*, d.body ->> 'title' AS title, d.body ->> 'doc_kind' AS doc_kind, tr.body ->> 'table' AS of
+                                       FROM current_links l JOIN entries e ON e.key = l.source_key JOIN revisions d ON d.id = e.head_revision
+                                       JOIN entries t ON t.key = l.target_key JOIN revisions tr ON tr.id = t.head_revision
+                                       WHERE l.relation = 'describes' AND l.claims IS NOT NULL AND t.kind = 'column' AND tr.body ->> 'table' = ANY(%s)
+                                       ORDER BY l.source_key, l.target_key""", (order,)).fetchall()
         own = {r["source_key"] for r in rows if r["target_key"] == key}  # the pages that describe the entry itself
         out, read = [], of_tenants.claims(self)
         for r in rows:
-            source = through[order.index(r["target_key"])]
+            source = through[order.index(r["of"])]
             for c in read(r["claims"] or [{"kind": None, "severity": None, "section": r["section"], "says": r["says"]}]):
                 if source["tenants"] is not None and c["tenant"] not in source["tenants"]:
                     continue
-                if c["kind"] or r["target_key"] == key or r["source_key"] not in own:
+                if c["kind"] or (r["target_key"] == r["of"] and (r["target_key"] == key or r["source_key"] not in own)):
                     out.append({"document": r["source_key"], "title": r["title"], "doc_kind": r["doc_kind"], "section": c["section"], "says": c["says"],
                                 "claim": c["kind"], "severity": c["severity"], "through": r["target_key"],
-                                "changed_since": r["target_revision"] != r["target_head"], **of_tenants.marks(source, c["tenant"])})
-        return sorted(out, key=lambda d: (*_trap_order(d), order.index(d["through"]), d.get("tenant") or "", d["document"]))
+                                "changed_since": r["target_revision"] != r["target_head"], **of_tenants.marks(source, c["tenant"]),
+                                "_at": (order.index(r["of"]), r["target_key"] != r["of"], r["target_key"])})
+        return [{k: v for k, v in d.items() if k != "_at"}
+                for d in sorted(out, key=lambda d: (*_trap_order(d), d["_at"], d.get("tenant") or "", d["document"]))]
 
     def _traps(self, keys: list[str], tenant: str | None = None) -> dict[str, list[dict]]:
         """The traps documents record for each of these tables and columns, worst first: what looks right and is not.
