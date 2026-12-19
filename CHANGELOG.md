@@ -7,6 +7,9 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+- `odcl mcp` ships a skill over the MCP skills extension (`io.modelcontextprotocol/skills`): `before-you-write-sql`, the order in which an agent checks traps, measurements and joins before it writes a query. Clients that support the extension list it with `skills/list` and read its files as `skill://` resources. See [Skills](docs/agents-and-python.md#skills).
+- A table's documents (`odcl docs`, `documents_for`, `GET /v1/entries/{key}/documents`, and `documents` in `odcl show` and `get_entry`) now include every typed claim about its columns, each naming its column in `through`. An agent reading a table sees what its codes mean (a `vocab` claim on one column) without asking about each column. The web page marks them "about its column".
+
 ## 0.8.0 (2026-12-12)
 
 **Before upgrading**, back up the catalog and check that you have PostgreSQL 14 or newer.
