@@ -788,7 +788,8 @@ def _ops() -> list[Operation]:
                            "`measured`: its rows, bytes and when its data was last modified (null when nothing was measured). "
                            "For a table or column, `traps` comes first: "
                            "what documents say looks right about it and is not (a table's includes its columns'). `joins` are the joins "
-                           "someone measured on it, those that do not work first. Read both before writing a query. A copy of a definition also "
+                           "someone measured on it, those that do not work first. Read both before writing a query. `documents` holds what pages "
+                           "say of it, and a table's includes what they say of its columns, such as what a code means (`vocab`). A copy of a definition also "
                            "has what its definition says, marked `from_definition`. A definition has `tenants`: how many tenants have it, the facts "
                            "that differ by tenant rolled up (`rollups`), and where their columns differ (`schema`); pass `tenant` to read it for "
                            "one tenant, with that tenant's facts merged in and its table path in `at_tenant`."),
@@ -801,7 +802,8 @@ def _ops() -> list[Operation]:
                   mcp_help="What documents (knowledge-base pages, findings, runbooks) say about a table, column or project, traps first: one "
                            "row per claim, with the page, its section, what it says, and the claim's kind in `claim` (trap: looks right and is "
                            "not; vocab: what a value or word means; stat: a measured number; coverage: how much of the data it holds; null: "
-                           "untyped) and `severity`. A column also gets what pages say about its table. Says when the entry was redefined "
+                           "untyped) and `severity`. A column also gets what pages say about its table, and a table every typed claim about its "
+                           "columns, the column named in `through`: check these before filtering on a value. Says when the entry was redefined "
                            "after a page described it."),
         Operation("joins", "the joins someone measured on a table or through a column, those that do not work first",
                   lambda c, key, tenant=None: _module("joins").for_entry(c, key, tenant), (KEY, TENANT),

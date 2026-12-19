@@ -8,12 +8,14 @@ with $ODCL_TOKEN, so a person's assistant needs no database credentials and its 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from . import __version__
 from .operations import OPERATIONS, Operation, prepare
@@ -45,6 +47,59 @@ def _tool(op: Operation) -> dict:
 
 
 TOOLS = [_tool(op) for op in OPERATIONS if op.mcp]
+
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+SKILLS_DIR = Path(__file__).parent / "skills"
+SKILL_TTL_MS = 300_000
+MIME = {".md": "text/markdown", ".txt": "text/plain", ".sql": "application/sql", ".json": "application/json"}
+
+
+def _frontmatter(text: str) -> dict:
+    """A SKILL.md's frontmatter: the `key: value` lines between its opening `---` lines. Ours are flat, one line each."""
+    lines = text.split("\n")
+    if lines[0] != "---" or "---" not in lines[1:]:
+        raise ValueError("SKILL.md must open with --- frontmatter ---")
+    fields = {}
+    for line in lines[1:lines.index("---", 1)]:
+        key, sep, value = line.partition(":")
+        if not sep or not key.strip():
+            raise ValueError(f"frontmatter line {line!r} is not `key: value`")
+        fields[key.strip()] = value.strip()
+    return fields
+
+
+def load_skills(root: Path = SKILLS_DIR) -> dict[str, dict]:
+    """The skills shipped with odcl (MCP skills extension, SEP-2640), by SKILL.md URI.
+
+    Each is a directory of `skills/` holding SKILL.md and its supporting files, served as `skill://<name>/<file>`.
+    """
+    skills = {}
+    for skill_md in sorted(root.glob("*/SKILL.md")):
+        folder = skill_md.parent
+        frontmatter = _frontmatter(skill_md.read_text())
+        if frontmatter.get("name") != folder.name or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", folder.name) or len(folder.name) > 64:
+            raise ValueError(f"{skill_md}: name must be the folder's name, lowercase words joined by single hyphens")
+        if not frontmatter.get("description"):
+            raise ValueError(f"{skill_md}: needs a description")
+        files = {}
+        for path in sorted(p for p in folder.rglob("*") if p.is_file() and not p.name.startswith(".")):
+            data = path.read_bytes()
+            uri = f"skill://{folder.name}/{path.relative_to(folder).as_posix()}"
+            files[uri] = {"data": data, "mimeType": MIME.get(path.suffix, "text/plain"), "size": len(data),
+                          "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+        uri = f"skill://{folder.name}/SKILL.md"
+        skills[uri] = {"uri": uri, "frontmatter": frontmatter, "files": files}
+    return skills
+
+
+def _skill_entry(skill: dict) -> dict:
+    """A skill as skills/list and skills/get answer it: SKILL.md first, then every supporting file with its digest and size."""
+    order = [skill["uri"]] + [u for u in skill["files"] if u != skill["uri"]]
+    return {"uri": skill["uri"], "frontmatter": skill["frontmatter"],
+            "resources": [{"uri": u, "digest": skill["files"][u]["digest"], "size": skill["files"][u]["size"]} for u in order]}
+
+
+SKILLS = load_skills()
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -137,8 +192,12 @@ class Tools:
             return {"code": "failed", "error": str(e)[:300]}, True
 
 
-def build(tools: Tools):
-    """The MCP server for these tools, on the SDK's low-level Server (the tool list depends on --allow-writes)."""
+def build(tools: Tools, skills: dict[str, dict] = SKILLS):
+    """The MCP server for these tools, on the SDK's low-level Server (the tool list depends on --allow-writes).
+
+    It also serves odcl's skills (the MCP skills extension): `skills/list` and `skills/get` describe them, and each file is a
+    `skill://` resource. The SDK has no helpers for the extension yet, so its two methods are registered here by hand.
+    """
     from mcp import types
     from mcp.server.lowlevel import Server
 
@@ -150,7 +209,42 @@ def build(tools: Tools):
         result, failed = tools.result(params.name, params.arguments or {})  # one connection, used from the server's own thread
         return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(result, indent=2))], is_error=failed)
 
-    return Server("odcl", version=__version__, instructions=INSTRUCTIONS, on_list_tools=list_tools, on_call_tool=call_tool)
+    class GetSkillParams(types.RequestParams):
+        uri: str
+
+    def unknown(what: str, uri: str):
+        from mcp.shared.exceptions import MCPError
+        from mcp.types.jsonrpc import INVALID_PARAMS
+        return MCPError(INVALID_PARAMS, f"No {what} {uri!r}")
+
+    cached = {"ttlMs": SKILL_TTL_MS, "cacheScope": "public"}  # the same skills for every user of this odcl version
+
+    async def list_skills(ctx, params):
+        return {"skills": [_skill_entry(s) for s in skills.values()], **cached}
+
+    async def get_skill(ctx, params):
+        if params.uri not in skills:
+            raise unknown("skill", params.uri)
+        return {"skill": _skill_entry(skills[params.uri]), **cached}
+
+    files = {uri: f for s in skills.values() for uri, f in s["files"].items()}
+
+    async def list_resources(ctx, params):
+        return types.ListResourcesResult(resources=[types.Resource(uri=uri, name=uri.removeprefix("skill://"), mime_type=f["mimeType"], size=f["size"])
+                                                    for uri, f in files.items()])
+
+    async def read_resource(ctx, params):
+        f = files.get(str(params.uri))
+        if f is None:
+            raise unknown("resource", str(params.uri))
+        return types.ReadResourceResult(contents=[types.TextResourceContents(uri=str(params.uri), mime_type=f["mimeType"], text=f["data"].decode())])
+
+    server = Server("odcl", version=__version__, instructions=INSTRUCTIONS, on_list_tools=list_tools, on_call_tool=call_tool,
+                    on_list_resources=list_resources, on_read_resource=read_resource)
+    server.add_request_handler("skills/list", types.PaginatedRequestParams, list_skills)  # one page: odcl ships a handful
+    server.add_request_handler("skills/get", GetSkillParams, get_skill)
+    server.extensions[SKILLS_EXTENSION] = {}
+    return server
 
 
 def main(catalog: Catalog | Remote, allow_writes=False) -> int:
