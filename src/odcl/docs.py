@@ -189,6 +189,9 @@ def read_page(catalog: Catalog, file: Path, named_by: Path, repo_url: str | None
     for _ in (ref["path"].split("/") if ref else []):
         root = root.parent  # the checkout's root, whose name stands in for the repository when it has no web address
     repository = _repository(url_base, root.name if ref else base.resolve().name)
+    status = block.get("status")
+    require(status in (None, "proposed", "approved"), "docs", f"{file}: status is proposed (not yet reviewed) or approved")
+    answers = _answers(block.get("answers"), file)
     marks = headings(body)
     anchors = {h["anchor"] for h in marks}
     keys = catalog.history.keys(DESCRIBED)
@@ -233,7 +236,18 @@ def read_page(catalog: Catalog, file: Path, named_by: Path, repo_url: str | None
             "owner": str(meta["owner"]) if meta and meta.get("owner") else None, "doc_kind": str(block["kind"]) if block.get("kind") else None,
             "description": first_paragraph(body), "text": body, "headings": marks,
             "url": f"{url_base}/blob/{commit}/{relative}" if url_base and commit else url_base or None, "commit": commit,
-            "digest": hashlib.sha256(content.encode()).hexdigest(), "describes": describes, "joins": joins, "patterns": patterns, "unresolved": unresolved}
+            "digest": hashlib.sha256(content.encode()).hexdigest(), "describes": describes, "joins": joins, "patterns": patterns, "unresolved": unresolved,
+            "status": status, "answers": answers}
+
+
+def _answers(value, file: Path) -> list[int]:
+    """The flags a page answers, by number: one, or a list of them."""
+    if value in (None, []):
+        return []
+    items = value if isinstance(value, list) else [value]
+    require(len(items) <= 100 and all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in items), "docs",
+            f"{file}: answers is a flag's number, or a list of at most 100 of them")
+    return sorted(set(items))
 
 
 def _git(where: Path, *argv: str, strip: bool = True) -> str | None:
@@ -266,7 +280,10 @@ def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = No
     With `dry_run`, all of it is worked out and none of it is kept: the answer is what an import would do now."""
     require(paths, "docs", "Name at least one Markdown file or folder")
     repo_url = web_url(repo_url) or repo_url if repo_url else None
+    from .flags import resolve
     counts, skipped, unresolved, seen, scopes = {"added": 0, "changed": 0, "unchanged": 0, "retired": 0}, 0, {}, set(), set()
+    proposed: list[str] = []
+    resolved: dict[str, list[int]] = {}
     pages: dict[str, list[str]] = {"added": [], "changed": [], "retired": []}
     dirty = set(uncommitted(paths))
     read_dirty = []
@@ -276,6 +293,13 @@ def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = No
             if page is None:
                 skipped += 1
                 continue
+            if named_by.is_dir():  # a folder imported: the pages under it that are gone are retired
+                inside = file.resolve().relative_to(named_by.resolve()).as_posix()
+                scopes.add((page["repository"], page["path"].removesuffix(inside)))
+            status, answers = page.pop("status"), page.pop("answers")
+            if status == "proposed":  # not reviewed yet: it reaches no agent until a person approves it
+                proposed.append(f"document:{page['repository']}/{page['path']}".lower())
+                continue
             written = catalog.put("document", page)
             counts[written["change"]] += 1
             seen.add(written["key"])
@@ -283,11 +307,11 @@ def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = No
                 pages[written["change"]].append(written["key"])
             if file.resolve().as_posix() in dirty:
                 read_dirty.append(written["key"])
-            if page["unresolved"]:
-                unresolved[written["key"]] = page["unresolved"]
-            if named_by.is_dir():  # a folder imported: the pages under it that are gone are retired
-                inside = file.resolve().relative_to(named_by.resolve()).as_posix()
-                scopes.add((page["repository"], page["path"].removesuffix(inside)))
+            done, problems = resolve(catalog, answers, written["key"], written["revision"]) if answers else ([], [])
+            if done:
+                resolved[written["key"]] = done
+            if page["unresolved"] or problems:
+                unresolved[written["key"]] = page["unresolved"] + problems
         for repository, prefix in scopes:
             for r in catalog.db.execute(f"""SELECT r.body FROM entries e JOIN revisions r ON r.id = e.head_revision
                                            WHERE e.kind = 'document' AND r.body ->> 'repository' = %s AND (r.body ->> 'path') LIKE %s
@@ -302,7 +326,8 @@ def import_docs(catalog: Catalog, paths: list[str], *, repo_url: str | None = No
                     pages["retired"].append(body["key"])
         if dry_run:
             raise psycopg.Rollback()  # leave the transaction without keeping any of it
-    return {"documents": counts, "pages": pages, "skipped": skipped, "unresolved": unresolved, "uncommitted": read_dirty, "dry_run": bool(dry_run)}
+    return {"documents": counts, "pages": pages, "skipped": skipped, "proposed": sorted(proposed), "flags_resolved": resolved,
+            "unresolved": unresolved, "uncommitted": read_dirty, "dry_run": bool(dry_run)}
 
 
 HOOK_MARK = "# odcl-docs-hook"
