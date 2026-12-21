@@ -61,11 +61,14 @@ importer's token or, when `ODCL_LINEAGE_TOKEN` is set, that token.
 """
 from __future__ import annotations
 
+import gzip
+import hashlib
 import hmac
 import json
 import os
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import lru_cache
 from importlib import resources
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -119,6 +122,20 @@ class Refused(Exception):
         self.status, self.code = status, code
 
 
+@lru_cache(maxsize=8)
+def _gzipped(body: bytes) -> bytes:
+    return gzip.compress(body, compresslevel=9, mtime=0)
+
+
+def _accepts_gzip(header: str | None) -> bool:
+    """Whether an Accept-Encoding header takes gzip, and does not refuse it with q=0."""
+    for part in (header or "").split(","):
+        coding, _, params = part.strip().partition(";")
+        if coding.strip().lower() in ("gzip", "*"):
+            return not re.fullmatch(r"\s*q\s*=\s*0(\.0*)?\s*", params)
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 30  # seconds a client may take to send a request: a slow one does not hold a thread for ever
     server_version = "odcl"
@@ -145,7 +162,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json(self, status: int, value) -> None:
-        self._send(status, json.dumps(value, default=str).encode(), "application/json")
+        body, extra = json.dumps(value, default=str).encode(), {"Vary": "Accept-Encoding"}
+        if len(body) > 1024 and _accepts_gzip(self.headers.get("Accept-Encoding")):
+            body, extra["Content-Encoding"] = gzip.compress(body, compresslevel=6), "gzip"
+        self._send(status, body, "application/json", extra)
 
     def _error(self, status: int, code: str, message: str) -> None:
         error = {"code": code, "message": message}
@@ -212,10 +232,28 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in STATIC:
             if url.path == "/" and self.sso and not self._signed_in_browser():
                 return self._redirect("/auth/login?next=" + quote(single_sign_on.safe_next(url.path + (f"?{url.query}" if url.query else ""))))
-            name, kind = STATIC[url.path]
-            body = resources.files("odcl").joinpath("web", name).read_bytes()
-            return self._send(200, body, kind, {"Content-Security-Policy": POLICY, "X-Frame-Options": "DENY"})
+            return self._static(url.path)
         self._route("GET", url)
+
+    def _static(self, path: str) -> None:
+        """The page, its script or its style. The script and style may be kept by the browser, which asks again each
+        time and gets a 304 while they are unchanged; the page itself is never kept. Each is gzipped when the browser
+        accepts that."""
+        name, kind = STATIC[path]
+        body = resources.files("odcl").joinpath("web", name).read_bytes()
+        extra = {"Content-Security-Policy": POLICY, "X-Frame-Options": "DENY", "Vary": "Accept-Encoding"}
+        if path != "/":
+            tag = f'"{hashlib.sha256(body).hexdigest()[:20]}"'
+            extra |= {"ETag": tag, "Cache-Control": "no-cache"}
+            if tag in (self.headers.get("If-None-Match") or "").replace("W/", "").split(", "):
+                self.send_response(304)
+                for header, value in extra.items():
+                    self.send_header(header, value)
+                self.end_headers()
+                return None
+        if _accepts_gzip(self.headers.get("Accept-Encoding")):
+            body, extra["Content-Encoding"] = _gzipped(body), "gzip"
+        return self._send(200, body, kind, extra)
 
     def do_POST(self):  # noqa: N802
         url = urlsplit(self.path)

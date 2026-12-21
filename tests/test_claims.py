@@ -93,6 +93,33 @@ def test_a_page_makes_several_typed_claims_about_one_entry_and_traps_are_listed_
     assert [r["claim"] for r in catalog.documents(SUMMARY)] == ["trap", "coverage"] and catalog.documents(SUMMARY)[0]["section"] == "traps"
 
 
+def test_a_table_s_documents_say_what_pages_claim_of_its_columns_as_its_traps_do(catalog, tmp_path):
+    load(catalog, write(tmp_path, pay_codes=PAY_CODES, notes=NOTES_PAGE))
+    rows = catalog.documents(CODES)
+    assert [(r["claim"], r["severity"], r["says"], r["through"], r["document"]) for r in rows] == [
+        ("trap", None, "Codes are reused across tenants", CODE, PAGE),           # a column's trap reaches its table, naming the column
+        ("trap", "low", "Late on the first of the month", CODES, NOTES),
+        (None, None, "One row per pay code", CODES, PAGE),                       # the table's own before its columns'
+        ("vocab", None, "REG = regular hours, OT = overtime", CODE, PAGE),
+        ("stat", "low", "212 distinct codes", CODE, PAGE)]                       # Notes' "Loaded nightly" has no kind: it stays with the column
+    assert {(r["through"], r["says"]) for r in rows if r["claim"] == "trap"} == {(t["on"], t["says"]) for t in catalog.get(CODES)["traps"]}
+    assert catalog.get(CODES)["documents"] == rows
+    assert {r["through"] for r in catalog.documents(SUMMARY)} == {SUMMARY}  # no page describes its columns
+
+
+def test_the_command_line_and_the_web_route_name_the_column_a_table_s_claim_is_of(database, catalog, tmp_path, capsys, serve):
+    import json
+    import urllib.request
+    from urllib.parse import quote
+
+    from odcl.cli import main
+    load(catalog, write(tmp_path, pay_codes=PAY_CODES))
+    assert main(["--database-url", database, "docs", "warehouse.hr.pay_codes"]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == f"{PAGE}  trap (medium): Codes are reused across tenants  (about {CODE})"
+    with urllib.request.urlopen(f"{serve()}/v1/entries/{quote(CODES, safe='')}/documents") as response:
+        assert json.loads(response.read()) == catalog.documents(CODES)
+
+
 def test_an_entry_and_a_search_result_say_their_traps_first(catalog, tmp_path):
     load(catalog, write(tmp_path, pay_codes=PAY_CODES, notes=NOTES_PAGE))
     summary = catalog.get(SUMMARY)
@@ -154,4 +181,5 @@ def test_the_command_line_and_the_mcp_tools_put_traps_first(database, catalog, t
     tools = Tools(catalog)
     assert tools.call("find_data", {"query": "pay summary", "kind": "table"})["results"][0]["traps"][0]["severity"] == "high"
     assert tools.call("documents_for", {"key": CODE})["documents"][0]["claim"] == "trap"
+    assert tools.call("documents_for", {"key": "warehouse.hr.pay_codes"})["documents"][0]["through"] == CODE  # the table's include its columns'
     assert list(tools.call("get_entry", {"key": SUMMARY}))[3] == "traps" and "traps" in INSTRUCTIONS

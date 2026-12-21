@@ -1,6 +1,5 @@
 """`odcl serve`: the HTTP API and the web page. Every read answers with what the Python operation answers."""
 import json
-import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -10,28 +9,12 @@ import pytest
 
 from odcl import Catalog, vertex
 from odcl.dbt import dbt_entries
-from odcl.server import make_server
 from test_dataform import SNAPSHOT, sync_history
 from test_openlineage import EVENT
 from test_vertex import EXPECTED, FakeVertex, build, load
 
 DBT = Path(__file__).parent / "fixtures" / "dbt_medallion" / "target"
 GOLD = "churn.main_gold.account_features"
-
-
-@pytest.fixture
-def serve(database):
-    servers = []
-
-    def start(**options):
-        server = make_server(database, host="127.0.0.1", port=0, **options)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        servers.append(server)
-        return f"http://127.0.0.1:{server.server_address[1]}"
-    yield start
-    for server in servers:
-        server.shutdown()
-        server.server_close()
 
 
 @pytest.fixture
@@ -122,3 +105,21 @@ def test_the_web_page_is_served_with_a_policy_that_runs_only_its_own_script(serv
     status, headers, _ = call(root + "/app.js")
     assert status == 200 and headers["Content-Type"].startswith("text/javascript")
     assert call(root + "/../pyproject.toml")[0] == 404 and call(root + "/%2e%2e/store.py")[0] == 404
+
+
+def test_the_script_and_style_are_gzipped_and_revalidated(serve):
+    import gzip
+
+    root = serve()
+    _, plain, script = call(root + "/app.js")
+    assert "Content-Encoding" not in plain and plain["Cache-Control"] == "no-cache" and plain["ETag"]
+    status, headers, packed = call(root + "/app.js", headers={"Accept-Encoding": "br, gzip"})
+    assert status == 200 and headers["Content-Encoding"] == "gzip" and gzip.decompress(packed) == script
+    assert len(packed) < len(script) / 2 and headers["ETag"] == plain["ETag"]
+    assert "Content-Encoding" not in call(root + "/app.css", headers={"Accept-Encoding": "gzip;q=0"})[1]
+    status, headers, body = call(root + "/app.js", headers={"If-None-Match": plain["ETag"]})
+    assert status == 304 and body == b"" and headers["ETag"] == plain["ETag"]
+    status, headers, _ = call(root + "/", headers={"If-None-Match": plain["ETag"]})
+    assert status == 200 and headers["Cache-Control"] == "no-store" and "ETag" not in headers
+    status, headers, packed = call(root + "/v1/operations", headers={"Accept-Encoding": "gzip"})
+    assert status == 200 and headers["Content-Encoding"] == "gzip" and json.loads(gzip.decompress(packed)) == get(root + "/v1/operations")

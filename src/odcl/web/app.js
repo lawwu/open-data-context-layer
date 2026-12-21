@@ -927,7 +927,8 @@ function documentedIn(entry) {
     docs.length ? h("ul", { class: "results" }, docs.map((d) => h("li", {},
       h("div", {}, kindBadge("document"), " ", entryLink(d.document, d.title || short(d.document)), d.doc_kind ? h("span", { class: "muted" }, ` · ${d.doc_kind}`) : null,
         d.section ? h("span", { class: "muted" }, " · ", h("code", {}, `#${d.section}`)) : null,
-        d.through !== entry.key ? h("span", { class: "muted" }, d.from_definition ? " · about " : d.tenant && d.through.startsWith(entry.kind) ? " · about its copy " : " · about its table ", entryLink(d.through)) : null,
+        d.through !== entry.key ? h("span", { class: "muted" }, d.from_definition ? " · about " : d.tenant && d.through.startsWith(entry.kind) ? " · about its copy "
+          : entry.kind === "table" && d.through.startsWith("column:") ? " · about its column " : " · about its table ", entryLink(d.through)) : null,
         d.changed_since ? [" ", h("span", { class: "status warning", title: "Redefined after the page described it" }, "△ redefined since the page described it")] : null),
       d.says || d.claim ? h("p", {}, claimBadge(d.claim, d.severity), d.claim ? " " : null, d.says, tenantNote(d)) : null)))
       : h("p", { class: "muted" }, "No document describes this yet."));
@@ -1849,6 +1850,7 @@ document.getElementById("search").addEventListener("submit", (event) => {
 {
   const opener = document.getElementById("palette-open");
   opener.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K";
+  opener.setAttribute("aria-label", `${opener.textContent} Open the command palette`);
   opener.addEventListener("click", () => palette.open());
 }
 window.addEventListener("hashchange", route);

@@ -154,30 +154,22 @@ def test_the_command_line_imports_and_lists_the_documents_of_an_entry(database, 
     assert f"{PAGE}  #status-codes  Closed = status_code IN ('C', 'X')" in capsys.readouterr().out
 
 
-def test_the_web_route_and_the_mcp_tool_answer_what_the_python_read_answers(database, catalog, kb):
+def test_the_web_route_and_the_mcp_tool_answer_what_the_python_read_answers(catalog, kb, serve):
     pytest.importorskip("mcp")
     import json
-    import threading
     import urllib.request
     from urllib.parse import quote
 
     from odcl.mcp import Tools
-    from odcl.server import make_server
     load(catalog, kb)
     expected = catalog.documents(STATUS)
     assert Tools(catalog).call("documents_for", {"key": STATUS}) == {"documents": expected}
     assert PAGE in [r["key"] for r in Tools(catalog).call("find_data", {"query": "refund reopens"})["results"]]
-    server = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        base = f"http://127.0.0.1:{server.server_address[1]}/v1/entries"
-        with urllib.request.urlopen(f"{base}/{quote(STATUS, safe='')}/documents") as response:
-            assert json.loads(response.read()) == expected
-        with urllib.request.urlopen(f"{base}/{quote(PAGE, safe='')}") as response:
-            assert json.loads(response.read()) == json.loads(json.dumps(catalog.get(PAGE), default=str))
-    finally:
-        server.shutdown()
-        server.server_close()
+    base = serve() + "/v1/entries"
+    with urllib.request.urlopen(f"{base}/{quote(STATUS, safe='')}/documents") as response:
+        assert json.loads(response.read()) == expected
+    with urllib.request.urlopen(f"{base}/{quote(PAGE, safe='')}") as response:
+        assert json.loads(response.read()) == json.loads(json.dumps(catalog.get(PAGE), default=str))
 
 
 def test_a_page_whose_frontmatter_a_linter_owns_puts_the_odcl_block_in_an_html_comment(catalog, tmp_path):

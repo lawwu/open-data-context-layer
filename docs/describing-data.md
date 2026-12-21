@@ -59,7 +59,7 @@ uv run odcl docs warehouse.sales.orders.status_code
 - **Revisions.** Importing an unchanged page changes nothing; an edited one is a new revision.
 - **Search** covers the title, headings and text.
 - **`describes` links.** Each one pins the revision of the table, column or project it names. Re-importing an unchanged page keeps that pin, because nobody re-read the page. So when the column is redefined later, its page, the column and `odcl overview` all say it was redefined after the page described it, until the page is edited.
-- **A column** also shows the pages that describe its table.
+- **A column** also shows the pages that describe its table, and **a table** the typed claims pages make about its columns (see [Traps and other typed claims](#traps-and-other-typed-claims)).
 - **Patterns** are resolved at every import, one link per entry they match, and kept on the page, so a later import links copies added since.
 - **What is not found.** A key or pattern that matches nothing, or a section the page has no heading for, is not an error. It is reported by the import and on the page.
 - **Retirement.** A page imported before and now gone from the folder, or that no longer has an `odcl:` block, is retired: a new revision that describes nothing. Its links stay in its history, not as current. Importing one file never retires the others.
@@ -124,6 +124,7 @@ odcl:
 
 - **Traps come first.** A table's or column's page opens with a "Known traps" panel. `odcl find` and `find_data` put a result's `traps` before everything else it says. `odcl show` and `get_entry` do the same. `odcl docs` and `documents_for` list one row per claim, traps first and the worst first. So a person or an agent meets the trap before writing the query.
 - **Who a trap reaches.** A column also gets its table's traps, and a table its columns', since either is what a query of it meets. Each trap names the entry the page said it of (`on`).
+- **Who a claim reaches.** `odcl docs` and `documents_for` on a table also list every typed claim pages make about its columns, each naming the column in `through`. What a page says of a column without a `kind` stays with the column, so a wide table's list stays short.
 - **Several claims about one entry.** Each typed item is its own claim, with its own section and line. Items without a `kind` are still read together as one, as before.
 - **A claim about one tenant.** `tenant` on a typed claim says it holds for that tenant. Said of a [definition](importing.md#copies-of-one-definition), it reaches that tenant's copy and no other, and the definition sums such claims up across tenants ("at 2 tenants: …", "match rate 65%–96% at 6 tenants (median 93%)") rather than listing each. A `stat` rolls up by its `measure`, else by its sentence with the number taken out; its number is `value`, else the one number in `says`.
 - **What is checked.** A `kind` or `severity` that is not one of those, a severity or a `tenant` without a kind, a `value` or `measure` on a claim that is not a `stat`, or a typed claim that says nothing is refused, and nothing of that import is written.

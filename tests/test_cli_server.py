@@ -1,15 +1,13 @@
 """The command line through an `odcl serve`: no database credentials, and writes recorded as the token's user."""
-import threading
 
 import pytest
 
 from odcl import Catalog, users
 from odcl.cli import main
-from odcl.server import make_server
 
 
 @pytest.fixture
-def server(database, monkeypatch):
+def server(database, monkeypatch, serve):
     with Catalog(database, actor="setup") as c:
         c.put("table", {"path": "core.sales.daily_totals", "description": "Totals by day"})
         c.put("column", {"table": "core.sales.daily_totals", "name": "amount", "dtype": "NUMERIC"})
@@ -18,12 +16,9 @@ def server(database, monkeypatch):
         users.add(c, "ana", "editor")
         users.add(c, "rex", "reader")
         tokens = {name: users.make_token(c, name)["token"] for name in ("root", "ana", "rex")}
-    http = make_server(database, host="127.0.0.1", port=0)
-    threading.Thread(target=http.serve_forever, daemon=True).start()
+    url = serve()
     monkeypatch.delenv("ODCL_DATABASE_URL", raising=False)  # nothing here can reach the database
-    yield f"http://127.0.0.1:{http.server_address[1]}", tokens, database
-    http.shutdown()
-    http.server_close()
+    return url, tokens, database
 
 
 def odcl(capsys, monkeypatch, url, token, *argv):

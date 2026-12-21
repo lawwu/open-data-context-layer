@@ -862,8 +862,9 @@ def _ops() -> list[Operation]:
                   mcp_help="What documents (knowledge-base pages, findings, runbooks) say about a table, column or project, traps first: one "
                            "row per claim, with the page, its section, what it says, and the claim's kind in `claim` (trap: looks right and is "
                            "not; vocab: what a value or word means; stat: a measured number; coverage: how much of the data it holds; null: "
-                           "untyped) and `severity`. A column also gets what pages say about its table. Says when the entry was redefined "
-                           "after a page described it."),
+                           "untyped) and `severity`. A column also gets what pages say about its table, and a table the typed claims pages "
+                           "make about its columns (the traps in get_entry's `traps` among them); `through` is the entry the page said "
+                           "it of. Says when that entry was redefined after a page described it."),
         Operation("joins", "the joins someone measured on a table or through a column, those that do not work first",
                   lambda c, key, tenant=None: _module("joins").for_entry(c, key, tenant), (KEY, TENANT),
                   cli="joins list", http="GET /v1/entries/{key}/joins", mcp="joins_for", mcp_wrap="joins", text=_joins_text,

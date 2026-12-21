@@ -1,6 +1,5 @@
 """Users, roles and API tokens: in Python, on the command line, over HTTP and through the MCP tools."""
 import json
-import threading
 import urllib.error
 import urllib.request
 
@@ -9,7 +8,6 @@ import pytest
 from odcl import Catalog, users
 from odcl.cli import main
 from odcl.mcp import Remote, Tools
-from odcl.server import make_server
 from odcl.store import CatalogError
 from test_openlineage import EVENT
 
@@ -26,21 +24,6 @@ def people(database):
             users.add(direct, name, role, display_name=name.title())
             made[name] = users.make_token(direct, name, "test")["token"]
     return made
-
-
-@pytest.fixture
-def serve(database):
-    servers = []
-
-    def start(**options):
-        server = make_server(database, host="127.0.0.1", port=0, sso=options.pop("sso", False), **options)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        servers.append(server)
-        return f"http://127.0.0.1:{server.server_address[1]}"
-    yield start
-    for server in servers:
-        server.shutdown()
-        server.server_close()
 
 
 def call(url, method="GET", body=None, token=None, headers=None):
@@ -147,7 +130,7 @@ def test_the_command_line_manages_users_and_signs_in_with_odcl_token(database, m
 
 # ---- over HTTP -------------------------------------------------------------------------------------------------
 def test_reads_are_open_and_writes_need_an_editor(people, serve):
-    url = serve()
+    url = serve(sso=False)
     assert call(f"{url}/v1/search?q=sales")[0] == 200
     assert call(f"{url}/v1/me") == (200, {"user": None})
     project = {"name": "weekly_report", "description": "A weekly sales report"}
@@ -169,7 +152,7 @@ def test_reads_are_open_and_writes_need_an_editor(people, serve):
 
 
 def test_require_sign_in_closes_reads_too(people, serve):
-    url = serve(require_sign_in=True)
+    url = serve(sso=False, require_sign_in=True)
     assert call(f"{url}/v1/search?q=sales")[0] == 401
     assert call(f"{url}/v1/search?q=sales", token=people["cam"])[0] == 200
     assert call(f"{url}/v1/me", token=people["cam"])[1]["user"]["name"] == "cam"
@@ -178,7 +161,7 @@ def test_require_sign_in_closes_reads_too(people, serve):
 
 
 def test_users_and_tokens_over_http(people, serve):
-    url = serve()
+    url = serve(sso=False)
     assert call(f"{url}/v1/users", token=people["ben"])[0] == 403
     status, made = call(f"{url}/v1/users", "POST", {"name": "ci", "role": "importer", "display_name": "CI"}, token=people["ana"])
     assert status == 200 and made["role"] == "importer"
@@ -196,7 +179,7 @@ def test_users_and_tokens_over_http(people, serve):
 
 
 def test_openlineage_events_take_an_importer_token_or_the_shared_one(people, serve, monkeypatch):
-    url = serve(accept_lineage=True)
+    url = serve(sso=False, accept_lineage=True)
     assert call(f"{url}/api/v1/lineage", "POST", EVENT, token=people["ben"])[0] == 403
     status, body = call(f"{url}/api/v1/lineage", "POST", EVENT, token=people["etl"])
     assert status == 201, body
@@ -217,7 +200,7 @@ def test_mcp_tools_follow_the_users_role(database, people):
 
 
 def test_mcp_through_a_server_needs_no_database_credentials(people, serve):
-    url = serve()
+    url = serve(sso=False)
     remote = Tools(Remote(url, people["ben"]), allow_writes=True)
     found, failed = remote.result("find_data", {"query": "sales"})
     assert not failed and found["results"][0]["key"] == "table:core.sales.daily_totals"
@@ -241,7 +224,7 @@ def test_invalid_preview_never_dispatches_a_delivery(people, serve, monkeypatch)
     from odcl import alerts
     calls = []
     monkeypatch.setattr(alerts, "send", lambda catalog, dry_run: calls.append(dry_run) or {"dry_run": dry_run})
-    endpoint = serve() + "/v1/alerts/send"
+    endpoint = serve(sso=False) + "/v1/alerts/send"
     for value in [None, 0, 1, [], {}, "typo", ""]:
         assert call(endpoint, "POST", {"dry_run": value}, token=people["etl"])[0] == 400
     assert calls == []
