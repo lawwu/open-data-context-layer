@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Open Data Context Layer</title>
+  <meta name="description" content="Search the data catalog: tables, columns, projects, lineage and what changed.">
   <link rel="stylesheet" href="/app.css">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='2' width='5' height='4' rx='1' fill='%232a78d6'/%3E%3Crect x='10' y='10' width='5' height='4' rx='1' fill='%23eb6834'/%3E%3Cpath d='M6 4h2v8h2' fill='none' stroke='%23898781' stroke-width='1.5'/%3E%3C/svg%3E">
 </head>
@@ -21,12 +22,12 @@
     </nav>
     <form class="search" id="search" role="search">
       <input id="q" name="q" type="search" placeholder="Find tables, columns, projects" aria-label="Search the catalog" autocomplete="off">
-      <button id="palette-open" type="button" class="palette-open" title="Command palette" aria-label="Open the command palette"></button>
+      <button id="palette-open" type="button" class="palette-open" title="Command palette"></button>
     </form>
     <div class="account" id="account"></div>
   </header>
   <main id="main" tabindex="-1"></main>
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
-  <script src="/app.js"></script>
+  <script src="/app.js" defer></script>
 </body>
 </html>

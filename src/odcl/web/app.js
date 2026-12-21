@@ -1849,6 +1849,7 @@ document.getElementById("search").addEventListener("submit", (event) => {
 {
   const opener = document.getElementById("palette-open");
   opener.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K";
+  opener.setAttribute("aria-label", `${opener.textContent} Open the command palette`);
   opener.addEventListener("click", () => palette.open());
 }
 window.addEventListener("hashchange", route);
