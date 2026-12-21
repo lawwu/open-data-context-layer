@@ -34,6 +34,10 @@ Every `odcl` command, and how each one reaches the catalog.
 | `odcl joins list KEY [--tenant T]` | The joins someone measured on a table or through a column, those that do not work first |
 | `odcl joins record LEFT=RIGHT... [--fails] [--rate] [--tenant] [--query] [--measured] [--says]` | Record a join someone measured, or one that does not work |
 | `odcl joins retract JOIN` | Take back a join recorded by hand |
+| `odcl flag --task T --problem missing\|wrong --detail D [--key KEY] [--page PAGE] [--suggest S] [--evidence E]... [--agent A]` | Flag what was missing from the catalog or wrong in it, for a curator to answer ([Knowledge factory](knowledge-factory.md)) |
+| `odcl flags [--status S] [--key KEY]`, `odcl flags summary` | The flags, newest first; how the loop is doing |
+| `odcl flag reject FLAG --why TEXT`, `odcl flag reopen FLAG` | Say a flag is not a gap; open one again |
+| `odcl curate --kb PATH [--folder F] [--dry-run] [--since 7d] [--limit N] [--site-url URL]` | Propose pages that answer open flags, on a new branch of the knowledge base, for a person to approve; the model is the command in `$ODCL_CURATOR_COMMAND` |
 | `odcl instances DEFINITION PATTERN... [--exclude PATTERN...]` | Say which tables are copies of a definition (`'t-{tenant}.hr.pay_lines'` names each copy's tenant), so lineage, users and what the definition says go through them |
 | `odcl tenants DEFINITION [--tenant T] [--limit N]` | Which tenants have a definition's table, what differs between them summed up, then each tenant |
 | `odcl tenants alias TENANT [NAME...]` | Say a tenant's key and the other names it goes by, so its copies in every layer are one tenant's |

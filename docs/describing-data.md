@@ -65,6 +65,7 @@ uv run odcl docs warehouse.sales.orders.status_code
 - **Retirement.** A page imported before and now gone from the folder, or that no longer has an `odcl:` block, is retired: a new revision that describes nothing. Its links stay in its history, not as current. Importing one file never retires the others.
 - **One transaction.** Every file of one import is written together.
 - **Staying current.** See [Keeping documents in step with a repository](#keeping-documents-in-step-with-a-repository).
+- **Proposed pages and the flags a page answers.** `status: proposed` in the block keeps a page out of the catalog until a person changes it to `approved`; `answers: [17, 21]` resolves those [flags](knowledge-factory.md) when the page is imported. Any other `status` refuses the import. See [Knowledge factory](knowledge-factory.md#3-storage-and-closing-the-loop).
 
 The web page has a page for each document, with its links grouped by section and its Markdown drawn as a page: headings, lists, tables, code blocks, quotes and links. A link to another imported page opens that page in the catalog, and a link to a heading jumps to it. Nothing in a page runs: HTML in the file is shown as text and images are shown as links. Every entry has a "Documented in" panel, and search finds documents. The MCP server has a `documents_for` tool, and `find_data` returns documents. `Catalog.put("document", …)` and `odcl.docs.import_docs` are the Python interface.
 

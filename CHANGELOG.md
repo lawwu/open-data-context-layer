@@ -7,6 +7,11 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+Run `odcl migrate` after upgrading, for migration 0022.
+
+- **Flags.** An agent, or a person, flags what it needed from the catalog and did not find, or found wrong: `odcl flag`, the `flag_gap` MCP tool (with `--allow-writes`) and `POST /v1/flags`, as an editor. `odcl flags` lists them and `odcl flags summary` counts them; `odcl flag reject` and `reopen` move one. Flags and their changes of status are only ever added. This is the first part of the [knowledge factory](docs/knowledge-factory.md).
+- **Curate.** `odcl curate --kb PATH` groups the open flags by what they are about, asks a model (the command in `$ODCL_CURATOR_COMMAND`, which reads a prompt and prints JSON) for one draft page per group, checks every draft, and commits the pages that pass on a new `odcl-curate/<date>` branch of the knowledge base, with `status: proposed` and `draft: true`. Each page's flags become `proposed`. A flag about a page with no `odcl:` block gets that block added to the page's frontmatter, in a commit of its own; no other existing page is ever edited. Curate never pushes, merges or opens the pull request. `--dry-run` writes and records nothing, and with no model command it prints the prompts it would send.
+- **Pages answer flags.** `odcl import --docs` reads `status` and `answers` in a page's `odcl:` block. A page with `status: proposed` is left out and listed under `proposed` until a person approves it; any status other than `proposed` or `approved` refuses the import. An imported page's `answers: [ids]` resolves those flags, pinned to its revision, in the same transaction; the import lists them under `flags_resolved`, and a flag it cannot resolve is in `unresolved`, so `--dry-run` exits 1.
 - `odcl docs`, `documents_for` and `GET /v1/entries/{key}/documents` on a table also list the typed claims (trap, vocab,
   stat, coverage) that pages make about its columns, each naming the column in `through`, as `get_entry`'s `traps`
   already did. Before, a trap a page said of a column showed in the table's `traps` but its page was missing from the
