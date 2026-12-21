@@ -7,6 +7,10 @@ and the entry says so when one does. The catalog's schema is migrated in place b
 
 ## Unreleased
 
+- `odcl docs`, `documents_for` and `GET /v1/entries/{key}/documents` on a table also list the typed claims (trap, vocab,
+  stat, coverage) that pages make about its columns, each naming the column in `through`, as `get_entry`'s `traps`
+  already did. Before, a trap a page said of a column showed in the table's `traps` but its page was missing from the
+  table's documents. What a page says of a column without a kind is still listed only for the column.
 - The web page loads faster. Its script and style, and API answers over 1 KB, are sent gzipped when the browser accepts that. The browser keeps the script and style and checks them with an ETag, so a reload gets a 304 while they are unchanged. The page itself is still never cached.
 - Muted text on the light theme has enough contrast to read (4.9:1). The command palette button's accessible name includes its shortcut. The page has a meta description.
 
